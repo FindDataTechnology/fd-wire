@@ -1520,6 +1520,16 @@ function EntityMiniGraph({
     graph.nodes.forEach((node, i) => map.set(node.id, positions[i]!));
     return map;
   }, [graph.nodes, positions]);
+  const [hoverNode, setHoverNode] = useState<number | null>(null);
+  const incident = useMemo(() => {
+    if (hoverNode == null) return null;
+    const set = new Set<number>([hoverNode]);
+    for (const e of graph.edges) {
+      if (e.from_entity_id === hoverNode) set.add(e.to_entity_id);
+      if (e.to_entity_id === hoverNode) set.add(e.from_entity_id);
+    }
+    return set;
+  }, [hoverNode, graph.edges]);
 
   if (graph.nodes.length === 0) {
     return (
@@ -1549,6 +1559,9 @@ function EntityMiniGraph({
           const b = posById.get(edge.to_entity_id);
           if (!a || !b) return null;
           const annotation = edge.label ? `${edge.kind} · ${edge.label}` : edge.kind;
+          const edgeHot = incident ? incident.has(edge.from_entity_id) && incident.has(edge.to_entity_id) : false;
+          const edgeDim = incident != null && !edgeHot;
+          const edgeStroke = edgeHot ? "stroke-sky-500" : "stroke-slate-300";
           if (edge.from_entity_id === edge.to_entity_id) {
             // 自环（自引用如 员工.manager_id → 员工.id）：节点上方小回环圈。
             return (
@@ -1565,7 +1578,8 @@ function EntityMiniGraph({
                   r={14}
                   fill="none"
                   strokeWidth="1.5"
-                  className="stroke-slate-300"
+                  opacity={edgeDim ? 0.2 : 1}
+                  className={edgeStroke}
                 />
                 <text
                   x={a.x}
@@ -1595,8 +1609,9 @@ function EntityMiniGraph({
                 y1={a.y}
                 x2={b.x}
                 y2={b.y}
-                strokeWidth="1.5"
-                className="stroke-slate-300"
+                strokeWidth={edgeHot ? 2.5 : 1.5}
+                opacity={edgeDim ? 0.2 : 1}
+                className={edgeStroke}
               />
               <text
                 x={mx}
@@ -1618,6 +1633,9 @@ function EntityMiniGraph({
               data-testid="entity-graph-node"
               data-entity-id={node.id}
               onClick={() => onOpenNode(node.id)}
+              onPointerEnter={() => setHoverNode(node.id)}
+              onPointerLeave={() => setHoverNode((v) => (v === node.id ? null : v))}
+              opacity={incident != null && !incident.has(node.id) ? 0.35 : 1}
               className="cursor-pointer"
             >
               <title>{`${node.name} · ${node.dataset.name}`}</title>
