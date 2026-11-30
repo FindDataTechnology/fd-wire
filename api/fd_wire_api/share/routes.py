@@ -297,7 +297,7 @@ def open_shared_dashboard(
     except service.ShareLinkInvalid:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=_NOT_FOUND_DETAIL)
     artifact = service.get_published_artifact(db, artifact_id)
-    if artifact is None:
+    if artifact is None or artifact.kind != "dashboard":
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=_NOT_FOUND_DETAIL)
     row = service.get_pinned_version(db, artifact_id, version)
     if row is None:  # pragma: no cover - 正常链路版本行总在场，防御位

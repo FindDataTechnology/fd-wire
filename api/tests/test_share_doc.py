@@ -419,3 +419,13 @@ def test_workbench_includes_doc(db_session) -> None:
     section2 = artifacts_section(db_session, customer_id="cust-001")
     assert section2.by_kind["doc"] == 2
     assert section2.active_total == 2
+
+
+def test_doc_token_rejected_on_dashboard_path(client, db_session) -> None:
+    """doc 的合法令牌打 dashboard 路径 → kind 复核 404（反之亦然）。"""
+    aid = seed_doc(db_session)
+    link = _share(client, aid)
+    _base, _, query = link["url"].partition("?")
+    token = query.split("t=")[1].split("&")[0]
+    resp = client.get(f"/api/v1/share/dashboard/{aid}?t={token}&v=1")
+    assert resp.status_code == 404, resp.text
