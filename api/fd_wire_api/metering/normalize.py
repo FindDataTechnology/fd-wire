@@ -68,6 +68,7 @@ class _IdentityIn(BaseModel):
     model_config = ConfigDict(extra="allow")
 
     username: str = "anonymous"
+    subject: str | None = None
     principal_name: str | None = None
     auth_method: str | None = None
 
@@ -214,7 +215,8 @@ def normalize_event(
             request_id=request_id or None,
             server_name=server_name or None,
             tool_name=event.mcp_request.tool_name if event.mcp_request else None,
-            caller=event.identity.username if event.identity else None,
+            caller=((event.identity.subject or event.identity.username)
+                    if event.identity else None),
             credential_track=None,
             detail={
                 "missing": [
@@ -230,8 +232,13 @@ def normalize_event(
             event_timestamp=timestamp,
         )
 
-    caller = event.identity.username if event.identity else "anonymous"
-    track = resolve_credential_track(caller, settings.platform_identity_set())
+    username = event.identity.username if event.identity else "anonymous"
+    # 计费主体统一走词元账户 id：registry 审计的 identity.subject 对 sk- 调用方即 sub2api
+    # 用户 id（计费账户），quota/settle 均以它作 join 键；缺 subject 时回落 username（旧行为）。
+    # track 仍按 username 判平台身份，避免内部平台身份的口径漂移。
+    caller = ((event.identity.subject or event.identity.username)
+              if event.identity else "anonymous")
+    track = resolve_credential_track(username, settings.platform_identity_set())
     tool_name = event.mcp_request.tool_name if event.mcp_request else None
     rows = extract_rows_returned(raw)
 

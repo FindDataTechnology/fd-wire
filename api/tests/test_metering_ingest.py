@@ -444,3 +444,15 @@ def test_on_conflict_clause_compiles_for_both_dialects() -> None:
     )
     assert "ON CONFLICT" in lite_sql
     assert "DO NOTHING" in lite_sql
+
+
+def test_metering_caller_uses_subject_account_id(metering_client: TestClient) -> None:
+    """计费主体统一走词元账户 id：identity.subject 优先，username 只作展示。"""
+    events = [make_event(request_id="r-subj", username="alice@customer.com",
+                         subject="9001", rows=5)]
+    resp = push(metering_client, events)
+    assert resp.status_code == 200
+    rec = {r.request_id: r for r in all_records()}["r-subj"]
+    assert rec.caller == "9001"                      # 计费 join 键=账户 id
+    assert rec.caller_principal == "alice@customer.com"
+    assert rec.credential_track == "customer"

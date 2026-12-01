@@ -39,6 +39,7 @@ def make_event(
     log_type: str = "mcp_server_access",
     response_status: str = "success",
     object_id: Any | None = None,
+    subject: str | None = None,
 ) -> dict[str, Any]:
     """构造一条 MCPServerAccessRecord 形状的审计事件。
 
@@ -59,6 +60,7 @@ def make_event(
         "correlation_id": None,
         "identity": {
             "username": username,
+            **({"subject": subject} if subject is not None else {}),
             "auth_method": "oauth2",
             "provider": "cognito",
             "groups": [],
