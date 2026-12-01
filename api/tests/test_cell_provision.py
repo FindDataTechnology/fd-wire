@@ -553,7 +553,9 @@ class TestUpgradeHook:
         assert resp.status_code == 200
         db = admin_env.sf()
         try:
-            rows = db.query(CellProvisionRequest).filter_by(customer_id="acme").all()
+            # cell 身份用确定性短 id c<id>（change wire-cell-provision-identity），不是显示名
+            rows = db.query(CellProvisionRequest).filter_by(
+                customer_id=f"c{customer_id}").all()
             assert len(rows) == 1 and rows[0].state == "queued"
         finally:
             db.close()
@@ -561,7 +563,8 @@ class TestUpgradeHook:
         assert len(smtp_env.calls) == 1
         call = smtp_env.calls[0]
         assert call["to_addr"] == "support@finddatatech.cloud"
-        assert "acme" in call["subject"]
+        # 运营邮件主题用确定性短 id（cell 身份），不是显示名
+        assert f"c{customer_id}" in call["subject"]
 
     def test_patch_to_free_never_enqueues(self, admin_env, smtp_env):
         customer_id = _make_customer(admin_env)

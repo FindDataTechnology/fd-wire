@@ -377,7 +377,8 @@ def patch_customer(
         # 改档后的 plan 行要重取（plan 变量在 payload.plan_code 分支内）
         new_plan = db.get(BillingPlan, customer.plan_id)
         if new_plan is not None and _cell_provision_due(new_plan):
-            _enqueue_cell_provision_best_effort(customer.name)
+            from ..console.onboarding import customer_ref
+            _enqueue_cell_provision_best_effort(customer.name, customer_ref(customer.id))
     if payload.status is not None and payload.status.value in (
         CustomerStatus.SUSPENDED.value,
         CustomerStatus.CLOSED.value,
@@ -392,9 +393,11 @@ def _cell_provision_due(plan: BillingPlan) -> bool:
     return (plan.monthly_price_micro or 0) > 0
 
 
-def _enqueue_cell_provision_best_effort(customer_name: str) -> None:
+def _enqueue_cell_provision_best_effort(customer_name: str, customer_ref: str) -> None:
     """改档入队 + 运营邮件（fire-and-forget；失败只告警，不阻塞改档动作）。
 
+    cell 身份用确定性短 id `c<id>`（与开户授权面同一身份，pass cell-manager 白名单）；
+    `customer_name` 仅用于日志与运营邮件。
     会话纪律：cell_provision 两表在本包自有引擎（平台库同库、独立会话），
     不复用 admin 请求会话跨包写（contact 分区先例同款纪律）。
     """
@@ -405,7 +408,7 @@ def _enqueue_cell_provision_best_effort(customer_name: str) -> None:
     try:
         db = cell_provision_session()
         try:
-            result = cell_provision_service.enqueue(db, customer_name)
+            result = cell_provision_service.enqueue(db, customer_ref)
         finally:
             db.close()
         if result.created or result.requeued:
