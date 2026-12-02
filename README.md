@@ -1,13 +1,13 @@
 # Wire (柏讯)
 
+> **Part of the [Wire line (寻数·柏讯)](https://www.finddatatech.cloud/products/wire)** — Wire turns open data into dependable, metered data capabilities for applications and agents.
+>
+> [English](README.md) · [简体中文](README.zh-CN.md)
+
 <!-- deploy-location -->
 > **Deploy manifests are not in this repo.** Cluster manifests have moved to `fd-infra-deploy/all-services/`,
 > and Application definitions live in `fd-infra-deploy/argocd/`.
 > Rationale and criteria: `openspec/changes/consolidate-deploy-manifests` (2026-11-20).
-
-> **Part of the [Wire line (寻数·柏讯)](https://www.finddatatech.cloud/products/wire)** — Wire turns open data into dependable, metered data capabilities for applications and agents.
->
-> [English](README.md) · [简体中文](README.zh-CN.md)
 
 The **wire-line platform repo** among FindData's five lines (Yizuo / Lex / Wire / Facet / Constellation): a B2B data platform with three faces — public website, customer console, and internal back office. One domain, `wire.finddatatech.cloud`, with three entrances: `/` website, `/console` console, `/mcp` API entry (reverse-proxied to the registry wire entry).
 
