@@ -1,93 +1,87 @@
-# 柏讯（Wire）
+# Wire (柏讯)
 
 <!-- deploy-location -->
-> **部署清单不在本仓。** 集群清单已迁至 `fd-infra-deploy/all-services/`，
-> Application 定义在 `fd-infra-deploy/argocd/`。
-> 原因与判据：`openspec/changes/consolidate-deploy-manifests`（2026-11-20）。
+> **Deploy manifests are not in this repo.** Cluster manifests have moved to `fd-infra-deploy/all-services/`,
+> and Application definitions live in `fd-infra-deploy/argocd/`.
+> Rationale and criteria: `openspec/changes/consolidate-deploy-manifests` (2026-11-20).
 
+> **Part of the [Wire line (寻数·柏讯)](https://www.finddatatech.cloud/products/wire)** — Wire turns open data into dependable, metered data capabilities for applications and agents.
+>
+> [English](README.md) · [简体中文](README.zh-CN.md)
 
-> **Part of the [Wire line (寻数·柏讯)](https://www.finddatatech.cloud/products/wire) of [FindData](https://www.finddatatech.cloud)** — the wire platform: indicator ledger, build analytics, data demands, and end-to-end metering, served as REST and MCP surfaces.
+The **wire-line platform repo** among FindData's five lines (Yizuo / Lex / Wire / Facet / Constellation): a B2B data platform with three faces — public website, customer console, and internal back office. One domain, `wire.finddatatech.cloud`, with three entrances: `/` website, `/console` console, `/mcp` API entry (reverse-proxied to the registry wire entry).
 
-寻数五线（壹座/识律/柏讯/谦面/萬星）中 **wire 线的平台仓**：B2B 数据平台——公开官网、
-客户控制台、内部后台三面。单域 `wire.finddatatech.cloud` 三入口：`/` 官网、
-`/console` 控制台、`/mcp` API 入口（反代 registry wire 入口）。
+2026-10-04 decision: the wire line upgraded from "deliver one MCP server as a private image" to a B2B self-serve data platform (self-signup → long-lived key → browse the indicator catalogue → build analytics → file data demands, metered and billed end to end). Three founding architecture decisions: [ADR-0001](docs/adr/0001-registry-is-the-wire-facade.md), [ADR-0002](docs/adr/0002-cell-is-the-enterprise.md), [ADR-0003](docs/adr/0003-metering-attribution-is-dual-credential.md).
 
-2026-10-04 定案：wire 线从「私有镜像交付一个 MCP 服务器」升级为 B2B 自助数据平台
-（客户自助注册→领长命 key→浏览指标目录→构建分析→提数据需求，全链路计量计费）。
-架构决策起步三条：[ADR-0001](docs/adr/0001-registry-is-the-wire-facade.md)、
-[ADR-0002](docs/adr/0002-cell-is-the-enterprise.md)、
-[ADR-0003](docs/adr/0003-metering-attribution-is-dual-credential.md)。
+## What this repo holds today
 
-## 本仓现在有什么
-
-| 目录 | 职责 | 状态 |
+| Directory | Responsibility | Status |
 |---|---|---|
-| `web/` | 官网 + 控制台前端（React19 + Vite6 + TS + Tailwind4 + echarts + i18next 双语） | **在产**（2026-11-07 线上核证：SPA 门户已上线 wire.finddatatech.cloud，131 个 tsx，含定价/目录/控制台/分享页；本行「骨架」为陈文） |
-| `api/` | FastAPI 服务（`fd_wire_api`：结算/后台 API 起步） | 骨架 |
-| `cell-manager/` | 企业 cell 生命周期（开通/暂停/恢复/注销、容器+SQLite 卷、注册 registry） | v1 仅骨架 |
+| `web/` | Website + console front end (React 19 + Vite 6 + TS + Tailwind 4 + echarts + i18next bilingual) | **In production** (verified live 2026-11-07: the SPA portal is up at wire.finddatatech.cloud, 131 tsx files including pricing / catalogue / console / share pages; "skeleton" in an earlier line was stale) |
+| `api/` | FastAPI service (`fd_wire_api`: billing / admin API starting point) | Skeleton |
+| `cell-manager/` | Enterprise cell lifecycle (provision / pause / resume / deprovision, container + SQLite volume, registry registration) | v1 skeleton only |
 
-## 借用契约（不归本仓，经显式契约访问）
+## Borrowed contracts (not owned here; accessed through explicit contracts)
 
-- **business-mcp**：五库联邦数据读取工具（`rows_returned` 计量戳），`BUSINESS_MCP_URL`
-- **谦面 registry**：wire 入口——鉴权、逐调用审计、转发（ADR-0001），`REGISTRY_URL`
-- **sub2api 计费面**：客户账户平台代管、余额与结算，`SUB2API_BASE`
-- **DAAS 引擎**（fd-daas-mcp）：cell 内运行，零多用户化（ADR-0002），经 cell 编排
-- **token 网关**：AI 构建循环（token.finddatatech.cloud），`TOKEN_GATEWAY_URL`
+- **business-mcp**: five-database federated data-reading tools (`rows_returned` metering stamp), `BUSINESS_MCP_URL`
+- **Facet registry**: the wire entry — auth, per-call audit, forwarding (ADR-0001), `REGISTRY_URL`
+- **sub2api billing surface**: customer accounts held by the platform, balances and settlement, `SUB2API_BASE`
+- **DAAS engine** (fd-daas-mcp): runs inside a cell, zero multi-tenancy (ADR-0002), orchestrated by the cell
+- **Token gateway**: the AI build loop (token.finddatatech.cloud), `TOKEN_GATEWAY_URL`
 
-对兄弟线与外部组件只经 HTTP 契约访问、env 可重指——这条纪律与 fd-wanxing 同款，
-守住它才有跨线互联而不互相阻塞发布。
+Sibling lines and external components are reached only through HTTP contracts with re-pointable env vars — the same discipline as fd-wanxing. Holding it is what allows cross-line interconnection without blocking each other's releases.
 
-## 相关
+## Related
 
-- 治理：finddata 母仓 `openspec/changes/wire-platform-v1/`（specs 随代码成长后迁入本仓）
-- 品牌与五线语言：`~/finddata/CONTEXT.md`
-- 同范式参照：`fd-wanxing`（萬星独立仓）
+- Governance: the finddata mother repo `openspec/changes/wire-platform-v1/` (specs move into this repo as the code matures)
+- Brand and five-line language: `~/finddata/CONTEXT.md`
+- Same-pattern reference: `fd-wanxing` (the standalone Constellation repo)
 
-## 文档地图
+## Document map
 
-`docs/` 下 33 篇按主题分四组。不知道看哪篇时按这个表找：
+`docs/` holds 33 documents in four thematic groups. When unsure which to read, use this table:
 
-**架构与领域模型**
+**Architecture and domain model**
 
-| 文档 | 一句话 |
+| Document | One line |
 |---|---|
-| `docs/adr/` | 三条架构决策：registry 是 wire 门面、cell 是企业单元、计量归属是双凭据 |
-| `docs/cell-postgres-storage.md` | 企业 cell 的存储形态与卷布局 |
-| `docs/ontology-versioning.md` | 指标本体的版本化规则 |
-| `docs/registry-requirements.md` | registry 的能力要求（19K，最全的一份） |
+| `docs/adr/` | Three architecture decisions: registry is the wire facade, the cell is the enterprise unit, metering attribution uses dual credentials |
+| `docs/cell-postgres-storage.md` | Storage shape and volume layout of an enterprise cell |
+| `docs/ontology-versioning.md` | Versioning rules for the indicator ontology |
+| `docs/registry-requirements.md` | Capability requirements for the registry (19K, the most complete) |
 
-**客户与商业**
+**Customers and business**
 
-| 文档 | 一句话 |
+| Document | One line |
 |---|---|
-| `docs/customer-onboarding-integration.md` | 客户从注册到能用的完整链路 |
-| `docs/business-mcp-shared-objects-requirements.md` | 借用 business-mcp 时的对象契约 |
-| `docs/service-credentials.md` | 各面之间的凭据口径与轮换 |
-| `docs/ESIGN-WIRE-ACTION-AUDIT.md` | 电子签动作审计 |
+| `docs/customer-onboarding-integration.md` | The full path from signup to usable |
+| `docs/business-mcp-shared-objects-requirements.md` | Object contract when borrowing business-mcp |
+| `docs/service-credentials.md` | Credential conventions and rotation between faces |
+| `docs/ESIGN-WIRE-ACTION-AUDIT.md` | E-signature action audit |
 
-**平台与舰队**（`paas-*` 系列，9 篇）
+**Platform and fleet** (`paas-*` series, 9 documents)
 
-| 文档 | 一句话 |
+| Document | One line |
 |---|---|
-| `docs/paas-fleet-orchestration-modes.md` | 舰队编排的几种模式与适用场景 |
-| `docs/paas-fleet-turn-reliability-requirements.md` | 单轮可靠性要求 |
-| `docs/paas-fleet-self-heal-execution-requirements.md` | 自愈执行的边界 |
-| `docs/paas-wire-content-fleet-requirements.md` | 内容舰队的形态 |
-| `docs/paas-line-credential-renewal-requirements.md` | 线凭据轮换 |
-| `docs/paas-model-upstream-resilience-evidence.md` | 上游模型抖动的实测证据 |
-| `docs/paas-domain-action-requirements.md` / `paas-wire-remaining-closeout-requirements.md` / `paas-fleet-post-model-requirements.md` | 领域动作、收口清单、投递模型 |
+| `docs/paas-fleet-orchestration-modes.md` | Fleet orchestration modes and when to use them |
+| `docs/paas-fleet-turn-reliability-requirements.md` | Single-turn reliability requirements |
+| `docs/paas-fleet-self-heal-execution-requirements.md` | Boundaries of self-heal execution |
+| `docs/paas-wire-content-fleet-requirements.md` | Shape of the content fleet |
+| `docs/paas-line-credential-renewal-requirements.md` | Line credential rotation |
+| `docs/paas-model-upstream-resilience-evidence.md` | Measured evidence of upstream model jitter |
+| `docs/paas-domain-action-requirements.md` / `paas-wire-remaining-closeout-requirements.md` / `paas-fleet-post-model-requirements.md` | Domain actions, closeout list, delivery model |
 
-**运维与发布**
+**Operations and release**
 
-| 文档 | 一句话 |
+| Document | One line |
 |---|---|
-| `docs/release-with-migrations.md` | 带迁移的发布流程（改表时必读） |
-| `docs/provenance-ops.md` | 溯源数据的运维 |
-| `docs/publish-facts-to-kernel.md` | 把事实推给本体内核 |
-| `docs/handoff-pack-install-to-zcode.md` | pack 安装交接 |
-| `docs/registry-tool-snapshot-longterm.md` | 工具快照的长期形态 |
-| `docs/PERSONAL-CELL-EVAL.md` | 个人 cell 的评估结论 |
-| `docs/ROADMAP.md` `docs/ROADMAP-v2.md` | 路线图（v2 为现行） |
-| `docs/wire-intel-sentiment-fleet-requirements.md` | 情报与情绪舰队 |
+| `docs/release-with-migrations.md` | Release flow with migrations (must read when changing tables) |
+| `docs/provenance-ops.md` | Operating provenance data |
+| `docs/publish-facts-to-kernel.md` | Push facts to the ontology kernel |
+| `docs/handoff-pack-install-to-zcode.md` | Pack install handoff |
+| `docs/registry-tool-snapshot-longterm.md` | Long-term shape of tool snapshots |
+| `docs/PERSONAL-CELL-EVAL.md` | Evaluation conclusions for a personal cell |
+| `docs/ROADMAP.md` `docs/ROADMAP-v2.md` | Roadmap (v2 is current) |
+| `docs/wire-intel-sentiment-fleet-requirements.md` | Intelligence and sentiment fleet |
 
-新增文档请同时更新本表——`tools/check_doc_map.py` 会核「地图里的都在、`docs/` 下的都列了」。
+When adding a document, update this table too — `tools/check_doc_map.py` checks that "everything in the map exists and everything under `docs/` is listed".
