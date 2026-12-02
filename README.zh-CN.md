@@ -1,13 +1,13 @@
 # 柏讯（Wire）
 
+> **属于 [寻数·柏讯 Wire 线](https://www.finddatatech.cloud/products/wire)** — 柏讯把开放数据变成应用与智能体可稳定调用、可计量的数据能力。
+>
+> [English](README.md) · [简体中文](README.zh-CN.md)
+
 <!-- deploy-location -->
 > **部署清单不在本仓。** 集群清单已迁至 `fd-infra-deploy/all-services/`，
 > Application 定义在 `fd-infra-deploy/argocd/`。
 > 原因与判据：`openspec/changes/consolidate-deploy-manifests`（2026-11-20）。
-
-> **属于 [寻数·柏讯 Wire 线](https://www.finddatatech.cloud/products/wire)** — 柏讯把开放数据变成应用与智能体可稳定调用、可计量的数据能力。
->
-> [English](README.md) · [简体中文](README.zh-CN.md)
 
 寻数五线（壹座/识律/柏讯/谦面/萬星）中 **wire 线的平台仓**：B2B 数据平台——公开官网、
 客户控制台、内部后台三面。单域 `wire.finddatatech.cloud` 三入口：`/` 官网、
