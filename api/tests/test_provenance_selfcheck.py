@@ -60,7 +60,7 @@ def client_env(tmp_path, monkeypatch):
     monkeypatch.setenv("FD_WIRE_DATASETS_DATABASE_URL", "sqlite://")
     monkeypatch.setenv("FD_WIRE_DATASETS_AUTO_CREATE_TABLES", "1")
     monkeypatch.setenv("FD_WIRE_DATASETS_UPLOAD_DIR", str(tmp_path / "uploads"))
-    monkeypatch.delenv("FD_WIRE_PROVENANCE_INGEST_TOKEN", raising=False)
+    monkeypatch.delenv("FD_WIRE_PROVENANCE_INGEST_TOKENS", raising=False)
     monkeypatch.delenv(
         selfcheck.SELFCHECK_INTERVAL_ENV, raising=False
     )

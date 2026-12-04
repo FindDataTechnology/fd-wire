@@ -40,6 +40,11 @@ from console_fixture import bearer, install_fake_jwks, make_console_env, mint_id
 SUB_A = "sub-cust-001"
 CUSTOMER_A = bearer(mint_id_token(SUB_A))
 
+#: 令牌→账本绑定（fail-closed ingest 需要；cust-002 用于跨账本隔离用例）。
+TOKEN_A = "tok-a"
+TOKEN_B = "tok-b"
+TOKENS_ENV = json.dumps({TOKEN_A: "cust-001", TOKEN_B: "cust-002"})
+
 #: 信封哈希基字段（重组 event_hash 用，与 envelope.envelope_from_row 同构）
 _ENV_KEYS = (
     "v",
@@ -80,7 +85,7 @@ def client_env(tmp_path, monkeypatch):
     monkeypatch.setenv("FD_WIRE_DATASETS_DATABASE_URL", "sqlite://")
     monkeypatch.setenv("FD_WIRE_DATASETS_AUTO_CREATE_TABLES", "1")
     monkeypatch.setenv("FD_WIRE_DATASETS_UPLOAD_DIR", str(tmp_path / "uploads"))
-    monkeypatch.delenv("FD_WIRE_PROVENANCE_INGEST_TOKEN", raising=False)
+    monkeypatch.setenv("FD_WIRE_PROVENANCE_INGEST_TOKENS", TOKENS_ENV)
     install_fake_jwks(monkeypatch)
     make_console_env(tmp_path, monkeypatch, customers=[(SUB_A, "cust-001")])
     reset_datasets_runtime()
@@ -349,6 +354,7 @@ def test_evidence_package_route_streams_zip(client_env) -> None:
                 "subject": {"kind": "dataset", "key": "sales_2026"},
                 "payload": {"op": "update", "anchor": "pk:1"},
             },
+            headers={"X-Provenance-Token": TOKEN_A},
         )
         assert resp.status_code == 200, resp.text
 
@@ -387,6 +393,7 @@ def test_evidence_package_route_auth(client_env) -> None:
             "subject": {"kind": "dataset", "key": "sales_2026"},
             "payload": {"op": "update", "anchor": "pk:1"},
         },
+        headers={"X-Provenance-Token": TOKEN_B},
     )
     resp = client.get("/api/v1/provenance/evidence-package", headers=CUSTOMER_A)
     assert resp.status_code == 200

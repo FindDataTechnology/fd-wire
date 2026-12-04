@@ -12,6 +12,7 @@ wire-self-serve-launch 4.5）；数据集行经同库会话直插（本组端点
 
 from __future__ import annotations
 
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -30,6 +31,11 @@ SUB_B = "sub-cust-002"
 CUSTOMER_A = bearer(mint_id_token(SUB_A))
 CUSTOMER_B = bearer(mint_id_token(SUB_B))
 
+#: 令牌→账本绑定（每个令牌只能写其绑定账本；api 侧 fail-closed 依赖此配置）。
+TOKEN_A = "tok-a"
+TOKEN_B = "tok-b"
+TOKENS_ENV = json.dumps({TOKEN_A: "cust-001", TOKEN_B: "cust-002"})
+
 
 @pytest.fixture()
 def provenance_env(tmp_path, monkeypatch):
@@ -37,7 +43,7 @@ def provenance_env(tmp_path, monkeypatch):
     monkeypatch.setenv("FD_WIRE_DATASETS_DATABASE_URL", "sqlite://")
     monkeypatch.setenv("FD_WIRE_DATASETS_AUTO_CREATE_TABLES", "1")
     monkeypatch.setenv("FD_WIRE_DATASETS_UPLOAD_DIR", str(tmp_path / "uploads"))
-    monkeypatch.delenv("FD_WIRE_PROVENANCE_INGEST_TOKEN", raising=False)
+    monkeypatch.setenv("FD_WIRE_PROVENANCE_INGEST_TOKENS", TOKENS_ENV)
     install_fake_jwks(monkeypatch)
     make_console_env(
         tmp_path, monkeypatch,
@@ -67,6 +73,7 @@ def ingest(
     key: str = "sales_2026",
     event_id: str | None = None,
     headers: dict | None = None,
+    token: str | None = "auto",
 ):
     body = {
         "ledger": ledger,
@@ -77,9 +84,12 @@ def ingest(
     }
     if event_id:
         body["event_id"] = event_id
-    return client.post(
-        "/api/v1/provenance/ingest", json=body, headers=headers or {}
-    )
+    hdrs = dict(headers or {})
+    if token is not None:
+        if token == "auto":
+            token = TOKEN_B if ledger == "cust-002" else TOKEN_A
+        hdrs.setdefault("X-Provenance-Token", token)
+    return client.post("/api/v1/provenance/ingest", json=body, headers=hdrs)
 
 
 # ------------------------------------------------------------- ingest
@@ -121,26 +131,42 @@ def test_ingest_idempotent_same_event_id(provenance_env) -> None:
     assert overview.json()["last_seq"] == 2
 
 
-def test_ingest_token_enforced(provenance_env, monkeypatch) -> None:
-    """ingest_token 非空：缺头/错头 401，对头 200（常量时间比对路径）。"""
-    monkeypatch.setattr(get_settings(), "ingest_token", "secret-token")
+def test_ingest_fails_closed_without_token_config(provenance_env, monkeypatch) -> None:
+    """令牌表未配置（或非法）：拒绝写入而非匿名放行（旧实现 200 ⇒ 红）。"""
+    monkeypatch.setattr(get_settings(), "ingest_tokens", "")
+    resp = ingest(provenance_env.client, token=TOKEN_A)
+    assert resp.status_code == 503, resp.text
+    assert "未配置令牌" in resp.json()["detail"]
+    # 未配置时即便不带令牌也拒绝（不放行）
+    assert ingest(provenance_env.client, token=None).status_code == 503
+
+
+def test_ingest_token_enforced(provenance_env) -> None:
+    """缺头/错头 401，对头 200（常量时间比对路径）。"""
     client = provenance_env.client
-
-    missing = ingest(client)
-    assert missing.status_code == 401, missing.text
-
-    wrong = ingest(client, headers={"X-Provenance-Token": "wrong"})
-    assert wrong.status_code == 401, wrong.text
-
-    ok = ingest(client, headers={"X-Provenance-Token": "secret-token"})
+    assert ingest(client, token=None).status_code == 401
+    assert ingest(client, token="wrong").status_code == 401
+    ok = ingest(client, token=TOKEN_A)
     assert ok.status_code == 200, ok.text
     assert ok.json()["seq"] == 1
+
+
+def test_ingest_token_bound_to_ledger(provenance_env) -> None:
+    """令牌只可写其绑定账本：跨客户写入拒绝，本客户放行。"""
+    client = provenance_env.client
+    cross = ingest(client, ledger="cust-002", token=TOKEN_A)
+    assert cross.status_code == 403, cross.text
+    own = ingest(client, ledger="cust-001", token=TOKEN_A)
+    assert own.status_code == 200, own.text
+    other = ingest(client, ledger="cust-002", token=TOKEN_B)
+    assert other.status_code == 200, other.text
 
 
 def test_ingest_rejects_bad_body(provenance_env) -> None:
     resp = provenance_env.client.post(
         "/api/v1/provenance/ingest",
         json={"ledger": "", "type": "x", "actor": {}, "subject": {}, "payload": {}},
+        headers={"X-Provenance-Token": TOKEN_A},
     )
     assert resp.status_code == 422
 

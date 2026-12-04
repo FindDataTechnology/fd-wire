@@ -6,8 +6,9 @@ wire-self-serve-launch 4.5 客户面身份切换）。
   ``/overview`` 企业概览、``/datasets/{key}/events`` 时间线（倒序分页）、
   ``/datasets/{key}/status`` 溯源状态、``/datasets/{key}/tier`` 调档。
 - 内部面：``POST /ingest`` 供 cell-manager/转发器远端入账
-  （``FD_WIRE_PROVENANCE_INGEST_TOKEN`` 非空时要求 ``X-Provenance-Token``
-  常量时间比对匹配；空 = 开发态不设防）。
+  （``FD_WIRE_PROVENANCE_INGEST_TOKENS`` 令牌表非空、``X-Provenance-Token``
+  常量时间匹配且请求体账本等于令牌绑定账本才放行；未配置令牌 = fail-closed
+  拒绝，绝不匿名放行）。
 - 证据包（任务 7.1）：``GET /evidence-package`` 全量 zip 导出、
   ``GET /checkpoints/{epoch}``` 客户自持检查点单文件下载。
 - 完整性自检（任务 9.1）：``GET /selfcheck`` 最近报告、
@@ -59,17 +60,33 @@ router = APIRouter(tags=["provenance"])
 
 def require_ingest_token(
     x_provenance_token: str | None = Header(default=None, alias="X-Provenance-Token"),
-) -> None:
-    """内部入账令牌：``ingest_token`` 非空时常量时间比对（学 require_internal）。"""
-    expected = get_settings().ingest_token
-    if expected and (
-        not x_provenance_token
-        or not secrets.compare_digest(x_provenance_token, expected)
-    ):
+) -> str:
+    """内部入账令牌：未配置令牌即 fail-closed；令牌映射到其绑定账本并返回。
+
+    返回值为令牌绑定的账本（customer id）——调用方 MUST 以此为准，
+    不得信任请求体自报的 ``ledger``（跨客户写入拒绝）。
+    """
+    token_map = get_settings().ingest_token_map()
+    if not token_map:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="provenance ingest 未配置令牌（fail-closed，拒绝写入）",
+        )
+    if not x_provenance_token:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="ingest 端点需要有效的 X-Provenance-Token",
         )
+    bound_ledger: str | None = None
+    for token, ledger in token_map.items():
+        if secrets.compare_digest(x_provenance_token, token):
+            bound_ledger = ledger
+    if bound_ledger is None:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="ingest 端点需要有效的 X-Provenance-Token",
+        )
+    return bound_ledger
 
 
 def get_provenance_db() -> Iterator[Session]:
@@ -248,16 +265,22 @@ def set_dataset_tier(
 @router.post("/api/v1/provenance/ingest", response_model=EventEnvelopeOut)
 def ingest_event(
     payload: IngestIn,
-    _token: None = Depends(require_ingest_token),
+    bound_ledger: str = Depends(require_ingest_token),
     db: Session = Depends(get_provenance_db),
 ) -> EventEnvelopeOut:
     """内部入账（cell-manager 生命周期事件 / 转发器 WAL 事件 → 平台账本）。
 
-    幂等：同 ``event_id`` 重复提交返回既有信封（seq 不变、不重复入账）。
+    账本由令牌绑定决定，请求体 ``ledger`` 只作一致性校验（不等即拒绝，
+    不信任自报）。幂等：同 ``event_id`` 重复提交返回既有信封（seq 不变）。
     """
+    if payload.ledger != bound_ledger:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="X-Provenance-Token 未绑定该账本，跨客户写入被拒绝",
+        )
     row = ledger.append_event(
         db,
-        ledger=payload.ledger,
+        ledger=bound_ledger,
         type=payload.type,
         actor=payload.actor,
         subject=payload.subject,
