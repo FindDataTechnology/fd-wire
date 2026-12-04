@@ -9,6 +9,7 @@ payload / 伪装回执 merkle_root / 删事件）逐一被检出（退出码 1 +
 
 from __future__ import annotations
 
+import base64
 import io
 import json
 import subprocess
@@ -101,6 +102,8 @@ def _seed(
     ledger_name: str = "cust-001",
     n_events: int = 3,
     merkle_override: str | None = None,
+    backend: str = "customer",
+    external_ref: str = "epoch-1",
 ):
     """n 条业务事件 + 1 条封存回执（区间 Merkle 根按真实事件重算）。"""
     rows = []
@@ -129,8 +132,8 @@ def _seed(
             "first_seq": 1,
             "last_seq": n_events,
             "merkle_root": root,
-            "backend": "customer",
-            "external_ref": "epoch-1",
+            "backend": backend,
+            "external_ref": external_ref,
             "ts_external": "2026-10-07T01:00:00Z",
             "algo": "sha256",
         },
@@ -185,10 +188,17 @@ def test_bundle_layout(db, tmp_path) -> None:
     assert all(ln["v"] == 1 and ln["event_hash"].startswith("sha256:") for ln in lines)
     assert all(ln["created_at"] for ln in lines)
     assert lines[-1]["type"] == "ledger.epoch.sealed"
-    # 检查点未配置 → checkpoints/ 留空；anchors/ 有 README
+    # 检查点未配置 → checkpoints/ 留空；anchors/ 有 README；manifest 覆盖全部文件
     assert (bundle / "checkpoints").is_dir()
     assert not list((bundle / "checkpoints").iterdir())
     assert (bundle / "anchors" / "README.txt").is_file()
+    manifest = json.loads((bundle / "manifest.json").read_text(encoding="utf-8"))
+    assert set(manifest["files"]) == {"ledger.jsonl", "anchors/README.txt"}
+    import hashlib
+
+    assert manifest["files"]["ledger.jsonl"] == hashlib.sha256(
+        (bundle / "ledger.jsonl").read_bytes()
+    ).hexdigest()
     assert bundle == tmp_path / "bundle"
 
 
@@ -247,24 +257,80 @@ def test_tamper_delete_event_detected(db, tmp_path) -> None:
     assert "FAIL" in out and "prev_hash" in out
 
 
-def test_bundle_copies_checkpoints(db, tmp_path, monkeypatch) -> None:
-    """配置 checkpoint_dir 时 epoch-*.json 全部拷入包内（离线可验签）。"""
+def test_bundle_copies_verified_checkpoints(db, tmp_path, monkeypatch) -> None:
+    """配置 checkpoint_dir 时，根与回执一致的 epoch-*.json 拷入包内。"""
+    _rows, receipt = _seed(db)
+    root = receipt.payload["merkle_root"]
     cp_root = tmp_path / "cps"
     (cp_root / "cust-001").mkdir(parents=True)
     (cp_root / "cust-001" / "epoch-1.json").write_text(
-        json.dumps({"epoch": 1, "merkle_root": "0" * 64}), encoding="utf-8"
+        json.dumps({"epoch": 1, "merkle_root": root}), encoding="utf-8"
     )
-    (cp_root / "cust-001" / "epoch-2.json").write_text("{}", encoding="utf-8")
     (cp_root / "cust-001" / "notes.txt").write_text("不拷", encoding="utf-8")
     monkeypatch.setattr(
         export, "get_settings", lambda: SimpleNamespace(checkpoint_dir=str(cp_root))
     )
 
-    _seed(db)
     bundle = export.build_evidence_bundle(db, "cust-001", tmp_path / "bundle")
     copied = sorted(p.name for p in (bundle / "checkpoints").glob("epoch-*.json"))
-    assert copied == ["epoch-1.json", "epoch-2.json"]
+    assert copied == ["epoch-1.json"]
     assert not (bundle / "checkpoints" / "notes.txt").exists()
+
+
+def test_tampered_checkpoint_merkle_root_fails_export(db, tmp_path, monkeypatch) -> None:
+    """负例：检查点 merkle_root 与回执不符 ⇒ 导出失败（旧实现会静默拷入）。"""
+    _rows, receipt = _seed(db)
+    cp_root = tmp_path / "cps"
+    (cp_root / "cust-001").mkdir(parents=True)
+    (cp_root / "cust-001" / "epoch-1.json").write_text(
+        json.dumps({"epoch": 1, "merkle_root": "f" * 64}), encoding="utf-8"
+    )
+    monkeypatch.setattr(
+        export, "get_settings", lambda: SimpleNamespace(checkpoint_dir=str(cp_root))
+    )
+    # 回执根与检查点根确实不同（证负例有区分度）
+    assert receipt.payload["merkle_root"] != "f" * 64
+
+    with pytest.raises(ValueError, match="merkle_root 与回执不符"):
+        export.build_evidence_bundle(db, "cust-001", tmp_path / "bundle")
+
+
+def test_checkpoint_without_receipt_fails_export(db, tmp_path, monkeypatch) -> None:
+    """负例：检查点找不到对应 epoch 回执 ⇒ 导出失败（无法校验即不交付）。"""
+    _seed(db)  # 只有 epoch 1 回执
+    cp_root = tmp_path / "cps"
+    (cp_root / "cust-001").mkdir(parents=True)
+    (cp_root / "cust-001" / "epoch-2.json").write_text(
+        json.dumps({"epoch": 2, "merkle_root": "a" * 64}), encoding="utf-8"
+    )
+    monkeypatch.setattr(
+        export, "get_settings", lambda: SimpleNamespace(checkpoint_dir=str(cp_root))
+    )
+
+    with pytest.raises(ValueError, match="无对应 ledger.epoch.sealed 回执"):
+        export.build_evidence_bundle(db, "cust-001", tmp_path / "bundle")
+
+
+def test_ots_anchor_materialized(db, tmp_path) -> None:
+    """OTS 回执的 base64 凭据解码物化为 anchors/epoch-1.ots，README 如实列出。"""
+    blob = b"\x00\x01fake-ots-proof\xff"
+    ref = base64.b64encode(blob).decode("ascii")
+    _seed(db, backend="ots", external_ref=ref)
+
+    bundle = export.build_evidence_bundle(db, "cust-001", tmp_path / "bundle")
+    assert (bundle / "anchors" / "epoch-1.ots").read_bytes() == blob
+    readme = (bundle / "anchors" / "README.txt").read_text(encoding="utf-8")
+    assert "epoch-1.ots" in readme and "backend=ots" in readme
+
+
+def test_ots_anchor_missing_is_annotated(db, tmp_path) -> None:
+    """负例（诚实状态）：OTS 回执无 external_ref ⇒ README 标注缺失，不伪造文件。"""
+    _seed(db, backend="ots", external_ref="")
+
+    bundle = export.build_evidence_bundle(db, "cust-001", tmp_path / "bundle")
+    assert not list((bundle / "anchors").glob("*.ots"))
+    readme = (bundle / "anchors" / "README.txt").read_text(encoding="utf-8")
+    assert "epoch-1: OTS 凭据缺失" in readme
 
 
 # ------------------------------------------------------------- zip 下载路由
