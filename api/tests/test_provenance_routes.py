@@ -22,6 +22,8 @@ from fd_wire_api.app import app as fastapi_app
 from fd_wire_api.datasets.db import get_session, reset_datasets_runtime
 from fd_wire_api.datasets.models import Dataset
 from fd_wire_api.provenance import reset_provenance_runtime
+from fd_wire_api.provenance import ledger as provenance_ledger
+from fd_wire_api.provenance.models import LedgerEvent
 from fd_wire_api.provenance.settings import get_settings
 
 from console_fixture import bearer, install_fake_jwks, make_console_env, mint_id_token
@@ -129,6 +131,31 @@ def test_ingest_idempotent_same_event_id(provenance_env) -> None:
     assert following.json()["seq"] == 2  # 幂等重放未占号
     overview = client.get("/api/v1/provenance/overview", headers=CUSTOMER_A)
     assert overview.json()["last_seq"] == 2
+
+
+def add_receipt(
+    *, last_seq: int, epoch: int = 1, backend: str = "customer", ledger_name: str = "cust-001"
+) -> int:
+    """直插一条封存回执事件（subject=ledger，覆盖到 last_seq），返回回执 seq。"""
+    db = get_session()
+    row = provenance_ledger.append_event(
+        db,
+        ledger=ledger_name,
+        type="ledger.epoch.sealed",
+        actor={"kind": "platform", "id": "sealer"},
+        subject={"kind": "ledger", "id": ledger_name},
+        payload={
+            "epoch": epoch,
+            "first_seq": 1,
+            "last_seq": last_seq,
+            "merkle_root": "sha256:" + "0" * 64,
+            "backend": backend,
+        },
+    )
+    db.commit()
+    seq = row.seq
+    db.close()
+    return seq
 
 
 def test_ingest_fails_closed_without_token_config(provenance_env, monkeypatch) -> None:
@@ -258,6 +285,98 @@ def test_status_with_events(provenance_env) -> None:
     assert body["integrity"] == {"ok": True, "checked": 1}
     assert body["first_event_ts"] == first["ts_platform"]
     assert body["note"] is None
+
+
+def test_status_anchor_coverage_excludes_post_receipt_events(provenance_env) -> None:
+    """回执只覆盖到 last_seq：其后新增事件如实计为未锚定（旧实现报全锚定 ⇒ 红）。"""
+    client = provenance_env.client
+    make_dataset(key="sales_2026")
+    ingest(client)  # seq 1
+    ingest(client)  # seq 2
+    add_receipt(last_seq=2)  # seq 3（回执，覆盖到 2）
+    ingest(client)  # seq 4（回执之后）
+    ingest(client)  # seq 5（回执之后）
+
+    resp = client.get(
+        "/api/v1/provenance/datasets/sales_2026/status", headers=CUSTOMER_A
+    )
+    body = resp.json()
+    assert body["integrity"]["ok"] is True
+    assert body["anchored_through"] == {
+        "epoch": 1,
+        "backend": "customer",
+        "last_seq": 2,
+        "unanchored_events": 2,
+    }
+
+
+def test_status_detects_broken_chain(provenance_env) -> None:
+    """账本中段缺行（seq 跳号）：integrity.ok=false（旧实现只逐条验 hash ⇒ 误报 true）。"""
+    from fd_wire_api.provenance import envelope
+
+    client = provenance_env.client
+    make_dataset(key="sales_2026")
+    ingest(client)  # seq 1
+    ingest(client)  # seq 2
+    ingest(client)  # seq 3
+
+    before = client.get(
+        "/api/v1/provenance/datasets/sales_2026/status", headers=CUSTOMER_A
+    )
+    assert before.json()["integrity"]["ok"] is True
+
+    # 直接插入一条 seq=5 的事件（跳过 seq 4），行自洽但链断（append-only
+    # 触发器禁止删/改，故用「跳号插入」模拟缺行）。
+    db = get_session()
+    last = provenance_ledger.append_event(
+        db,
+        ledger="cust-001",
+        type="dataset.correction.added",
+        actor={"kind": "customer", "id": "cust-001", "sig": None},
+        subject={"kind": "dataset", "key": "sales_2026"},
+        payload={"op": "update", "anchor": "pk:gap"},
+    )  # seq 4（正常）
+    db.commit()
+    gap_seq = last.seq + 2  # seq 6，跳过 seq 5
+    ts = envelope.utc_now_iso_z()
+    nonce = "0" * 32
+    env = envelope.build_envelope(
+        ledger="cust-001",
+        seq=gap_seq,
+        type="dataset.correction.added",
+        actor={"kind": "customer", "id": "cust-001", "sig": None},
+        subject={"kind": "dataset", "key": "sales_2026"},
+        payload={"op": "update", "anchor": "pk:gap2"},
+        event_id="evt_gap_marker",
+        ts_platform=ts,
+        nonce=nonce,
+        prev_hash=last.event_hash,
+        algo=envelope.HASH_ALGO,
+    )
+    db.add(
+        LedgerEvent(
+            id="evt_gap_marker",
+            ledger="cust-001",
+            seq=gap_seq,
+            type="dataset.correction.added",
+            ts_platform=ts,
+            actor={"kind": "customer", "id": "cust-001", "sig": None},
+            subject={"kind": "dataset", "key": "sales_2026"},
+            payload={"op": "update", "anchor": "pk:gap2"},
+            payload_hash=env["payload_hash"],
+            nonce=nonce,
+            prev_hash=last.event_hash,
+            algo=envelope.HASH_ALGO,
+            event_hash=envelope.event_hash(env),
+        )
+    )
+    db.commit()
+    db.close()
+
+    after = client.get(
+        "/api/v1/provenance/datasets/sales_2026/status", headers=CUSTOMER_A
+    )
+    assert after.json()["integrity"]["ok"] is False
 
 
 # ------------------------------------------------------------- 调档

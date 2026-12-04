@@ -22,10 +22,17 @@ class IntegrityOut(BaseModel):
 
 
 class AnchoredThroughOut(BaseModel):
-    """数据集视图的锚定落点：最近回执的 epoch 与后端（账本级）。"""
+    """数据集视图的锚定落点：最近回执覆盖到的账本序号与后端。
+
+    ``last_seq`` 是回执实际覆盖的账本序号；``unanchored_events`` 是回执之后
+    该数据集仍未锚定的事件数（如实披露滞后，绝不把「存在回执」等同于
+    「全部事件已锚定」）。
+    """
 
     epoch: int
     backend: str
+    last_seq: int
+    unanchored_events: int
 
 
 class AnchoringOut(BaseModel):

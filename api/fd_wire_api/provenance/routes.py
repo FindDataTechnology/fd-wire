@@ -219,19 +219,28 @@ def dataset_status(
         .scalars()
         .all()
     )
-    ok = all(
+    # 完整性：逐条 event_hash 自洽 + 全链 prev_hash/序号连续（缺行/重排即 false）。
+    verify = ledger.verify_chain(db, customer_id)
+    ok = verify.ok and all(
         envelope.event_hash(envelope.envelope_from_row(row)) == row.event_hash
         for row in rows
     )
     last_receipt = _last_receipt(db, customer_id)
+    anchored_through: dict | None = None
+    if last_receipt:
+        covered = int(last_receipt.get("last_seq") or 0)
+        # 回执覆盖到 covered；其后（尚未封存）的事件如实计为未锚定。
+        unanchored = sum(1 for row in rows if row.seq > covered)
+        anchored_through = {
+            "epoch": last_receipt["epoch"],
+            "backend": last_receipt["backend"],
+            "last_seq": covered,
+            "unanchored_events": unanchored,
+        }
     return DatasetStatusOut(
         tier=dataset.provenance_tier,
         integrity=IntegrityOut(ok=ok, checked=len(rows)),
-        anchored_through=(
-            {"epoch": last_receipt["epoch"], "backend": last_receipt["backend"]}
-            if last_receipt
-            else None
-        ),
+        anchored_through=anchored_through,
         first_event_ts=rows[0].ts_platform if rows else None,
         note=None if rows else "启用前无历史事件（溯源起点=启用时点）",
     )
