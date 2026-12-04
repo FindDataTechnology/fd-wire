@@ -33,7 +33,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from ..console.auth import require_console_customer_id
+from ..console.auth import require_console_customer_actor, require_console_customer_id
 from ..data_plane.data_routes import ScheduleIn
 from ..datasets.db import get_db
 from ..datasets.ingest import EngineClientFactory, get_engine_client_factory
@@ -296,10 +296,12 @@ def list_pipelines(
 @router.post("", status_code=201)
 def create_pipeline(
     body: PipelineCreateIn,
-    customer_id: str = Depends(require_console_customer_id),
+    identity: tuple = Depends(require_console_customer_actor),
     db: Session = Depends(get_db),
 ) -> dict:
     """建管线（版本 1）；op 只认 derive|join|link，参数形状透传（运行时深校验）。"""
+    customer, actor_sub, role = identity
+    customer_id = str(customer.name)
     try:
         pipeline = service.create_pipeline(
             db,
@@ -308,7 +310,10 @@ def create_pipeline(
             description=body.description,
             base_dataset_id=body.base_dataset_id,
             steps=[s.model_dump() for s in body.steps],
-            created_by=customer_id,
+            created_by=(actor_sub or customer_id),
+            customer=customer,
+            actor_sub=actor_sub,
+            role=role,
         )
     except service.InvalidSteps as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
@@ -330,11 +335,13 @@ def create_pipeline(
 def update_pipeline(
     pipeline_id: str,
     body: PipelineUpdateIn,
-    customer_id: str = Depends(require_console_customer_id),
+    identity: tuple = Depends(require_console_customer_actor),
     db: Session = Depends(get_db),
 ) -> dict:
     """整量更新：仅名称/描述 → 就地改（响应无 version_created）；步骤/基础
     数据集变更 → 追加新版本（响应带 version_created，旧版本原样可查）。"""
+    customer, actor_sub, role = identity
+    customer_id = str(customer.name)
     pipeline = _pipeline_or_404(db, pipeline_id, customer_id)
     try:
         pipeline, version_created = service.update_pipeline(
@@ -344,7 +351,9 @@ def update_pipeline(
             description=body.description,
             base_dataset_id=body.base_dataset_id,
             steps=None if body.steps is None else [s.model_dump() for s in body.steps],
-            actor_sub=customer_id,
+            actor_sub=(actor_sub or customer_id),
+            customer=customer,
+            role=role,
         )
     except service.InvalidSteps as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
@@ -391,7 +400,7 @@ def get_pipeline(
 def run_pipeline(
     pipeline_id: str,
     body: RunIn = Body(default=RunIn()),
-    customer_id: str = Depends(require_console_customer_id),
+    identity: tuple = Depends(require_console_customer_actor),
     db: Session = Depends(get_db),
     engine_factory: EngineClientFactory = Depends(get_engine_client_factory),
 ) -> dict:
@@ -404,6 +413,8 @@ def run_pipeline(
     """
     from .settings import get_settings  # noqa: PLC0415
 
+    customer, actor_sub, _role = identity
+    customer_id = str(customer.name)
     pipeline = _pipeline_or_404(db, pipeline_id, customer_id)
     try:
         run = service.enqueue_run(
@@ -412,6 +423,7 @@ def run_pipeline(
             version=body.version,
             trigger=service.TRIGGER_MANUAL,
             actor=customer_id,
+            actor_sub=actor_sub,
         )
     except service.PipelineVersionNotFound as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc

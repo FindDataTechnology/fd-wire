@@ -48,6 +48,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from ..data_plane.auth import DataPlanePrincipal
+from ..datasets import acl
 from ..datasets import service as datasets_service
 from ..datasets.db import get_session
 from ..datasets.ingest import EngineCallError, EngineUnavailable
@@ -314,6 +315,26 @@ def execute_new_run(
     return run, step_rows
 
 
+def _console_customer(customer_id: str):
+    """客户行轻量副本（仅 ``logto_sub``）：跨库无法在 datasets 会话里查。"""
+    from types import SimpleNamespace  # noqa: PLC0415
+
+    from ..admin.db import get_session as get_platform_session  # noqa: PLC0415
+    from ..billing.models import Customer  # noqa: PLC0415
+
+    try:
+        session = get_platform_session()
+        try:
+            row = session.execute(
+                select(Customer).where(Customer.name == customer_id)
+            ).scalar_one_or_none()
+        finally:
+            session.close()
+    except Exception:  # noqa: BLE001 - 平台库不可用：无 owner 旁路（fail closed）
+        return None
+    return None if row is None else SimpleNamespace(logto_sub=row.logto_sub)
+
+
 def execute_run(
     db: Session,
     run: PipelineRun,
@@ -322,15 +343,39 @@ def execute_run(
     *,
     engine_factory,
     actor: str | None = None,
+    actor_sub: str | None = None,
     worker_id: str | None = None,
 ) -> list[PipelineRunStep]:
     """按版本执行一遍（线性或 DAG），返回本次落库的 step 行（按 seq 升序）。"""
     graph = build_graph(list(version_row.steps_json or []))
+    # 成员身份：manual 用调用者（入队时落 run.actor_sub），schedule 用版本
+    # 创建者 created_by；两者都拿不到时用空串——受限数据集因此 fail closed
+    # （空成员身份不再被 acl 当成「系统身份放行」）。
+    if actor_sub is None:
+        actor_sub = run.actor_sub
+    if actor_sub is None and run.trigger == "schedule":
+        actor_sub = version_row.created_by
     principal = DataPlanePrincipal(
         customer_id=pipeline.customer_id,
         channel="scheduler" if run.trigger == "schedule" else "console",
         actor_id=actor or pipeline.customer_id,
+        member_sub=actor_sub or "",
+        console_customer=_console_customer(pipeline.customer_id),
     )
+    # 每轮都先验 base 读权：槽位刷新路径不经过算子 ACL，撤权后调度刷新
+    # 仍会读 base——在此 fail closed，不产部分子集。
+    base = db.get(Dataset, version_row.base_dataset_id)
+    if base is not None:
+        try:
+            acl.can_access_principal(
+                db, principal=principal, dataset=base, need=acl.NEED_READ
+            )
+        except HTTPException as exc:
+            run.status = RUN_FAILED
+            run.finished_at = _utcnow_naive()
+            run.error_text = _error_text(exc)
+            db.commit()
+            return []
 
     rows = ensure_node_rows(db, run.id, graph)
     _resume_interrupted(db, rows, graph)

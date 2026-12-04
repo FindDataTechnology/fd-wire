@@ -489,6 +489,9 @@ def _register_derived_child(
         row_count=int(engine_result.get("rows") or 0),
         size_bytes=0,
         sync_status="ok",
+        # 子集可见性不得宽于父集：受限 base ⇒ 受限子集（否则一次派生就把
+        # restricted 内容放大成全队可读）。team base 仍落默认 team。
+        acl_mode=getattr(source, "acl_mode", None) or acl.ACL_MODE_TEAM,
     )
     db.add(dataset)
     db.commit()
@@ -743,6 +746,32 @@ def _require_cell_source(db: Session, dataset_id: str, principal: DataPlanePrinc
     return source
 
 
+def _require_secondary_dataset(
+    db: Session,
+    principal: DataPlanePrincipal,
+    key_or_id: str,
+    need: str = acl.NEED_READ,
+) -> Dataset:
+    """请求体声明的额外数据集（SQL ``tables`` / union 右集等）统一闸。
+
+    顺序：本客户 404（不泄露跨租户存在性）→ allowlist 403 → ACL 403。
+    任一失败都在调引擎前返回（spec「拒绝时引擎零触达」）。按 id 或 key
+    解析：SQL 占位用 ``dataset_key``，union/路径用数据集 id。
+    """
+    dataset = db.get(Dataset, key_or_id)
+    if dataset is None or dataset.customer_id != principal.customer_id:
+        dataset = db.execute(
+            select(Dataset).where(
+                Dataset.customer_id == principal.customer_id, Dataset.key == key_or_id
+            )
+        ).scalar_one_or_none()
+    if dataset is None:
+        raise HTTPException(status_code=404, detail=f"数据集 {key_or_id} 不存在")
+    ensure_dataset_allowed(principal, dataset.id)
+    _require_acl(db, principal, dataset, need)
+    return dataset
+
+
 @router.post(
     "/api/v1/datasets/{dataset_id}/filter",
     response_model=DatasetOut,
@@ -862,12 +891,7 @@ def dataset_union(
     left = _require_cell_source(db, dataset_id, principal)
     require_cell_tier(left, "纵向合并（union）")
     _require_acl(db, principal, left, acl.NEED_WRITE)
-    right = db.get(Dataset, body.right_dataset_id)
-    if right is None or right.customer_id != principal.customer_id:
-        raise HTTPException(
-            status_code=404, detail=f"数据集 {body.right_dataset_id} 不存在"
-        )
-    _require_acl(db, principal, right)
+    right = _require_secondary_dataset(db, principal, body.right_dataset_id)
     return _materialize_operator(
         db,
         principal=principal,
@@ -955,6 +979,9 @@ def dataset_sql_preview(
     source = _require_cell_source(db, dataset_id, principal)
     require_cell_tier(source, "SQL 试运行")
     _require_acl(db, principal, source)
+    # 试运行零副作用，但响应带 tables 里任意数据集的行——次级输入同样过闸
+    for table in body.tables:
+        _require_secondary_dataset(db, principal, table.dataset_key)
     return _call_operator_engine(
         engine_factory,
         principal,
@@ -993,15 +1020,7 @@ def dataset_sql(
     declared_keys.add(source.key)
     others: list[Dataset] = []
     for key in sorted(declared_keys - {source.key}):
-        parent = db.execute(
-            select(Dataset).where(
-                Dataset.customer_id == principal.customer_id, Dataset.key == key
-            )
-        ).scalar_one_or_none()
-        if parent is None:
-            raise HTTPException(status_code=404, detail=f"数据集 {key} 不存在")
-        _require_acl(db, principal, parent)
-        others.append(parent)
+        others.append(_require_secondary_dataset(db, principal, key))
     return _materialize_operator(
         db,
         principal=principal,

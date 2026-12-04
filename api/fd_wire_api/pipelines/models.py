@@ -91,6 +91,9 @@ class PipelineRun(DatasetsBase):
     version: Mapped[int] = mapped_column(Integer)
     #: manual | schedule（spec：调度触发与手动同等留痕并标注触发方式）
     trigger: Mapped[str] = mapped_column(String(16))
+    #: 触发者成员 sub（manual=调用者；schedule 空则运行时取版本 created_by）。
+    #: 执行器据此构造带成员身份的 principal 做数据集 ACL（wire-dataset-acl）。
+    actor_sub: Mapped[str | None] = mapped_column(String(64), nullable=True)
     #: running | success | failed
     status: Mapped[str] = mapped_column(String(16))
     started_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow_naive)

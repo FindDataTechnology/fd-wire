@@ -156,7 +156,13 @@ def can_access_principal(
     - console 轨道且本队 → 走同一 ``can_access``。
     """
     if getattr(principal, "channel", None) != "console":
-        return True
+        # scheduler 以管线创建者身份执行时携带 member_sub（wire-dataset-acl
+        # 的 pipeline 路径）：此时按 console 同口径判定，其余合成身份照旧不拦。
+        if not (
+            getattr(principal, "channel", None) == "scheduler"
+            and getattr(principal, "member_sub", None)
+        ):
+            return True
     member_sub = getattr(principal, "member_sub", None)
     if member_sub is None:
         return True  # data-key / 系统身份：不承载成员身份（D6）

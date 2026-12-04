@@ -360,3 +360,100 @@ def test_operator_respects_dataset_room(datasets_env, monkeypatch) -> None:
     )
     assert resp.status_code == 429, resp.text
     assert not env.fake.calls_for(TOOL_FILTER), "配额硬停时不得调引擎"
+
+
+# ------------------------------------------- 次级数据集 allowlist（data-key）
+
+
+def _mint_dataset_key(env, dataset_ids: list[str]) -> dict:
+    resp = env.client.post(
+        "/api/v1/data-plane-keys",
+        headers=AUTH,
+        json={"label": "secondary-allowlist", "dataset_ids": dataset_ids},
+    )
+    assert resp.status_code == 201, resp.text
+    return {"Authorization": f"Bearer {resp.json()['key']}"}
+
+
+def test_sql_preview_secondary_dataset_outside_allowlist_403(datasets_env) -> None:
+    """wdk 只允许 A：SQL preview 的 tables 声明 B ⇒ 403 且引擎零触达。"""
+    env = datasets_env
+    a = make_uploaded_dataset(env, name="A")
+    b = make_uploaded_dataset(env, name="B")
+    key = _mint_dataset_key(env, [a["id"]])
+    before = len(env.fake.calls)
+    resp = env.client.post(
+        f"/api/v1/datasets/{a['id']}/sql/preview",
+        headers=key,
+        json={
+            "sql": "SELECT * FROM {b}",
+            "tables": [{"name": "b", "dataset_key": b["key"]}],
+            "limit": 10,
+        },
+    )
+    assert resp.status_code == 403, resp.text
+    assert not env.fake.calls_for(TOOL_SQL_PREVIEW)
+    assert len(env.fake.calls) == before
+
+
+def test_sql_materialize_secondary_dataset_outside_allowlist_403(datasets_env) -> None:
+    """wdk 只允许 A：SQL 物化 tables 含 B ⇒ 403，无子数据集落库。"""
+    env = datasets_env
+    a = make_uploaded_dataset(env, name="A")
+    b = make_uploaded_dataset(env, name="B")
+    key = _mint_dataset_key(env, [a["id"]])
+    before = env.client.get("/api/v1/datasets", headers=AUTH).json()
+    resp = env.client.post(
+        f"/api/v1/datasets/{a['id']}/sql",
+        headers=key,
+        json={
+            "name": "混入 B",
+            "sql": "SELECT * FROM {b}",
+            "tables": [{"name": "b", "dataset_key": b["key"]}],
+        },
+    )
+    assert resp.status_code == 403, resp.text
+    assert not env.fake.calls_for(TOOL_SQL)
+    after = env.client.get("/api/v1/datasets", headers=AUTH).json()
+    assert len(after) == len(before)
+
+
+def test_union_right_dataset_outside_allowlist_403(datasets_env) -> None:
+    """wdk 只允许 A：union 右集 B ⇒ 403，引擎零触达。"""
+    env = datasets_env
+    a = make_uploaded_dataset(env, name="A")
+    b = make_uploaded_dataset(env, name="B")
+    key = _mint_dataset_key(env, [a["id"]])
+    before = len(env.fake.calls)
+    resp = env.client.post(
+        f"/api/v1/datasets/{a['id']}/union",
+        headers=key,
+        json={"name": "合并", "right_dataset_id": b["id"]},
+    )
+    assert resp.status_code == 403, resp.text
+    assert not env.fake.calls_for(TOOL_UNION)
+    assert len(env.fake.calls) == before
+
+
+def test_secondary_dataset_allowed_by_key_positive(datasets_env) -> None:
+    """正例：wdk 允许 [A,B] 时同一 SQL preview / union 正常通过。"""
+    env = datasets_env
+    a = make_uploaded_dataset(env, name="A")
+    b = make_uploaded_dataset(env, name="B")
+    key = _mint_dataset_key(env, [a["id"], b["id"]])
+    preview = env.client.post(
+        f"/api/v1/datasets/{a['id']}/sql/preview",
+        headers=key,
+        json={
+            "sql": "SELECT * FROM {b}",
+            "tables": [{"name": "b", "dataset_key": b["key"]}],
+            "limit": 10,
+        },
+    )
+    assert preview.status_code == 200, preview.text
+    union = env.client.post(
+        f"/api/v1/datasets/{a['id']}/union",
+        headers=key,
+        json={"name": "合并", "right_dataset_id": b["id"]},
+    )
+    assert union.status_code == 201, union.text
