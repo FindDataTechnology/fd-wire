@@ -94,6 +94,12 @@ jobs:
         run: python -m pytest tests/test_wanxing_client.py -q
 
   # 提示性作业：全量跑，红了看得见但不挡出片（原因见上）。
+  # 何时升级为阻塞闸（三条同时满足才升级，缺一就继续提示性）：
+  #   1. 那条时长敏感用例（test_sensitivity_closure_render_recheck_after_ancestor_change）
+  #      已修掉根因（不再是「本地绿/CI 红」的时序闪），本地连跑 3 次全绿；
+  #   2. api-full-advisory 在 CI 上**连续 10 次全绿**——单次绿不算数（本闸要拦的是
+  #      会累积的回归，不是偶发）；
+  #   3. 升级前先把这里的 continue-on-error 删掉，直接改成阻塞闸，别留中间态。
   api-full-advisory:
     runs-on: ubuntu-latest
     timeout-minutes: 25
