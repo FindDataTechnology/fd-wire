@@ -31,6 +31,11 @@ const SPAN_CLASS: Record<DashboardPanelSpan, string> = {
 /** table 面板超此行数启用内部滚动。 */
 const TABLE_SCROLL_THRESHOLD = 20;
 
+/** 快照取数时刻呈现（ISO → "MM-DD HH:mm"；坏值原样返回，不编造时间）。 */
+function formatAsOf(iso: string): string {
+  return iso ? iso.slice(5, 16).replace("T", " ") : iso;
+}
+
 export interface DashboardRendererProps {
   spec: unknown;
   /**
@@ -38,13 +43,19 @@ export interface DashboardRendererProps {
    * 公开分享页与市场渲染不传即无任何工具栏入口（公开只读红线）。
    */
   toolbar?: boolean;
+  /**
+   * 逐面板陈旧态（mark-kept-panels-stale）。刷新后 `kept` 的面板数据停在
+   * 更早的取数时刻；没有这个 prop，画面上它和刚刷新的面板长得一模一样，
+   * 分享出去的截图也一样。缺省 = 不标（首次渲染、编辑器预览）。
+   */
+  panelStatus?: Record<string, { kept: boolean; asOf?: string | null }>;
 }
 
 /**
  * 渲染仪表盘产物 spec（信封或本体均可——见 parseDashboardSpec）。
  * 编辑器的实时预览复用本组件。
  */
-export function DashboardRenderer({ spec, toolbar = false }: DashboardRendererProps) {
+export function DashboardRenderer({ spec, toolbar = false, panelStatus }: DashboardRendererProps) {
   const { t } = useTranslation();
   const parsed = useMemo(() => parseDashboardSpec(spec), [spec]);
 
@@ -91,7 +102,7 @@ export function DashboardRenderer({ spec, toolbar = false }: DashboardRendererPr
               data-panel-type={panel.type}
               className={`rounded-lg border border-slate-200 bg-white p-4 ${SPAN_CLASS[panel.span]}`}
             >
-              <PanelCard panel={panel} toolbar={toolbar} />
+              <PanelCard panel={panel} toolbar={toolbar} stale={panelStatus?.[panel.id]} />
             </div>
           ))}
           {parsed.badPanels.map((bad) => (
@@ -118,7 +129,15 @@ export function DashboardRenderer({ spec, toolbar = false }: DashboardRendererPr
 }
 
 /** 单个面板：标题 + 可选来源标注 + 类型化主体（+ 可选工具栏）。 */
-function PanelCard({ panel, toolbar }: { panel: DashboardPanel; toolbar: boolean }) {
+function PanelCard({
+  panel,
+  toolbar,
+  stale,
+}: {
+  panel: DashboardPanel;
+  toolbar: boolean;
+  stale?: { kept: boolean; asOf?: string | null };
+}) {
   const { t } = useTranslation();
   // 图数切换只对图表面板有意义（kpi 无表格语义，table 本来就是表）。
   const isChart = panel.type !== "kpi" && panel.type !== "table" && panel.type !== "list";
@@ -147,6 +166,17 @@ function PanelCard({ panel, toolbar }: { panel: DashboardPanel; toolbar: boolean
             className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] text-slate-500"
           >
             {panel.source}
+          </span>
+        )}
+        {stale?.kept && (
+          <span
+            data-testid="dashboard-panel-stale"
+            title={t("console.dashboard.refresh.staleBadgeUnknown")}
+            className="rounded bg-amber-50 px-1.5 py-0.5 text-[10px] font-medium text-amber-700"
+          >
+            {stale.asOf
+              ? t("console.dashboard.refresh.staleBadge", { time: formatAsOf(stale.asOf) })
+              : t("console.dashboard.refresh.staleBadgeUnknown")}
           </span>
         )}
         {panel.raw_option !== undefined && (

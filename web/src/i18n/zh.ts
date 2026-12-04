@@ -1212,6 +1212,10 @@ const zh = {
         contractSummary:
           "已刷新为版本 v{{version}}（契约刷新）：成功 {{refreshed}} / 保留 {{kept}} / 失败 {{failed}}。",
         contractFailure: "{{title}}：{{error}}",
+        // 逐面板陈旧标记（mark-kept-panels-stale）：kept 面板的数据停在更早的
+        // 取数时刻，画面必须说出来——否则聚合句说了「保留 M」，面板看起来仍全新。
+        staleBadge: "陈旧 · 数据截至 {{time}}",
+        staleBadgeUnknown: "陈旧 · 取数时间未知",
       },
       // 签名分享链接（wire-dashboard-share）：产物页入口 + 公开分享页文案
       //（分享页免登录只读、noindex、品牌面 wire-share-branding）。

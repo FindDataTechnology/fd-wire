@@ -1281,6 +1281,10 @@ const en: Translation = {
         contractSummary:
           "Refreshed as version v{{version}} (contract): {{refreshed}} refreshed / {{kept}} kept / {{failed}} failed.",
         contractFailure: "{{title}}: {{error}}",
+        // Per-panel staleness (mark-kept-panels-stale): a kept panel's numbers
+        // stopped updating at an earlier fetch, and the picture has to say so.
+        staleBadge: "Stale · data as of {{time}}",
+        staleBadgeUnknown: "Stale · fetch time unknown",
       },
       // Signed share links (wire-dashboard-share): the artifact-page entry and
       // the public share view (login-free read-only, noindex, branding from

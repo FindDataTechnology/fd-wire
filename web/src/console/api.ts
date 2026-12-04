@@ -2381,6 +2381,9 @@ export interface DashboardRefreshPanelResult {
   status: "refreshed" | "kept" | "failed";
   /** failed 面板的失败原因（服务端口径，如实呈现）。 */
   error?: string;
+  /** 该面板数据真正取到的时刻。kept 面板保留上一轮的取数时刻；历史快照
+   *  没有这个字段（未知），此时不要拿整板 refreshed_at 冒充。 */
+  as_of?: string | null;
 }
 
 /** 手动刷新响应（POST /artifacts/{id}/refresh）。 */

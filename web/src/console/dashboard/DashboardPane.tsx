@@ -174,6 +174,15 @@ export function DashboardPane({
           failed: contractPanels.filter((p) => p.status === "failed").length,
         })
       : t("console.dashboard.refresh.success", { version: refreshResult.version });
+  // 刷新响应里的逐面板状态 → 渲染器的陈旧标记。kept 面板的数据停在
+  // 它自己的取数时刻（后端 snapshot.as_of / 响应 as_of），没有就不猜。
+  const panelStatus = contractPanels
+    ? Object.fromEntries(
+        contractPanels
+          .filter((p) => p.status === "kept" || p.status === "refreshed")
+          .map((p) => [p.panel_id, { kept: p.status === "kept", asOf: p.as_of ?? null }]),
+      )
+    : undefined;
   const refreshFailures = (contractPanels ?? [])
     .filter((p) => p.status === "failed")
     .map((p) => ({
@@ -278,7 +287,7 @@ export function DashboardPane({
           <div className="mt-1">
             {/* toolbar：控制台查看态启用面板工具栏（全屏/导出图/图数切换/
                 复制数据）。分享页与市场渲染不传该 prop，红线靠默认值守住。 */}
-            <DashboardRenderer spec={detail.spec} toolbar />
+            <DashboardRenderer spec={detail.spec} toolbar panelStatus={panelStatus} />
           </div>
           {/* 定时刷新小节（wire-refresh-scheduler 4.1）：查看态管理入口；
               archived 由调度器自动清理调度行，不再展示。 */}

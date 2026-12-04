@@ -644,3 +644,55 @@ describe("List panel (list type)", () => {
     expect(screen.queryByTestId("dashboard-panel-toolbar")).toBeNull();
   });
 });
+
+describe("逐面板陈旧标记（mark-kept-panels-stale）", () => {
+  const SPEC = {
+    title: "看板",
+    spec: {
+      title: "看板",
+      panels: [
+        {
+          id: "a",
+          type: "kpi",
+          title: "刚刷新",
+          span: 1,
+          snapshot: { columns: ["value"], rows: [[1]] },
+        },
+        {
+          id: "b",
+          type: "kpi",
+          title: "保留",
+          span: 1,
+          snapshot: { columns: ["value"], rows: [[2]] },
+        },
+      ],
+    },
+  };
+
+  it("kept 面板带陈旧徽标且写出取数时刻，refreshed 面板不带", () => {
+    render(
+      <DashboardRenderer
+        spec={SPEC}
+        panelStatus={{
+          a: { kept: false, asOf: "2026-12-05T10:00:00Z" },
+          b: { kept: true, asOf: "2026-12-04T08:30:00Z" },
+        }}
+      />,
+    );
+    const badges = screen.getAllByTestId("dashboard-panel-stale");
+    expect(badges).toHaveLength(1);
+    expect(badges[0].textContent).toContain("12-04 08:30");
+  });
+
+  it("kept 但没有取数时刻时说「未知」，不拿整板时间冒充", () => {
+    render(<DashboardRenderer spec={SPEC} panelStatus={{ b: { kept: true, asOf: null } }} />);
+    const badges = screen.getAllByTestId("dashboard-panel-stale");
+    expect(badges).toHaveLength(1);
+    expect(badges[0].textContent).toContain("未知");
+  });
+
+  it("不传 panelStatus 时一个陈旧徽标都不出现（首次渲染/编辑器预览）", () => {
+    render(<DashboardRenderer spec={SPEC} />);
+    expect(screen.queryAllByTestId("dashboard-panel-stale")).toHaveLength(0);
+  });
+});
