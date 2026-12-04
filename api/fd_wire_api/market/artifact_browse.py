@@ -16,10 +16,11 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from ..artifacts.models import Artifact, ArtifactVersion
+from ..artifacts.models import Artifact
 from .artifact_service import (
     ACCESS_MODE_DEFAULT,
     VISIBILITY_MARKET,
+    published_version_row,
 )
 from .platform_publisher import PLATFORM_PUBLISHER_NAME
 
@@ -35,15 +36,6 @@ def _fmt(value: Any) -> str | None:
     if hasattr(value, "isoformat"):
         return value.isoformat() + "Z"
     return value
-
-
-def _latest_version(db: Session, artifact_id: int) -> ArtifactVersion | None:
-    return db.execute(
-        select(ArtifactVersion)
-        .where(ArtifactVersion.artifact_id == artifact_id)
-        .order_by(ArtifactVersion.version.desc())
-        .limit(1)
-    ).scalar_one_or_none()
 
 
 def _panel_summaries(spec: Any) -> list[dict]:
@@ -85,7 +77,8 @@ def card(artifact: Artifact, *, viewer_customer_id: str) -> dict:
         "id": artifact.id,
         "kind": artifact.kind,
         "title": artifact.title,
-        "version": artifact.version,
+        # 对外版本号取发布锚点（未审的 v+1 不泄露）
+        "version": artifact.published_version or artifact.version,
         "publisher_customer_id": artifact.customer_id,
         "is_mine": artifact.customer_id == viewer_customer_id,
         "is_platform": artifact.customer_id == PLATFORM_PUBLISHER_NAME,
@@ -96,11 +89,17 @@ def card(artifact: Artifact, *, viewer_customer_id: str) -> dict:
 
 
 def detail_view(db: Session, artifact: Artifact, *, viewer_customer_id: str) -> dict:
-    """详情：元数据 + 面板结构摘要（Q8）+ 报告范围元信息（Q11）。"""
-    latest = _latest_version(db, artifact.id)
-    spec = latest.spec if latest else None
+    """详情：元数据 + 面板结构摘要（Q8）+ 报告范围元信息（Q11）。
+
+    版本取 ``published_version`` 锚点（缺失回落最新并经 ``version_source``
+    如实标注）——发布后编辑的未审版本不出现在发现面。
+    """
+    version_row, version_source = published_version_row(db, artifact)
+    spec = version_row.spec if version_row else None
     out = {
         **card(artifact, viewer_customer_id=viewer_customer_id),
+        "version": version_row.version if version_row else artifact.version,
+        "version_source": version_source,
         "description": str((spec or {}).get("description") or "")[:500],
         "version_status": artifact.status,
     }
@@ -182,6 +181,9 @@ def resolve_renderable(
         db, artifact_id, customer_id
     ):
         return artifact, SOURCE_GRANT
-    if artifact_service.has_approved_request(db, artifact_id, customer_id):
+    # 审批放行只对 market 档生效：收窄到 directed 后只认 grant 名单
+    if artifact.visibility == VISIBILITY_MARKET and artifact_service.has_approved_request(
+        db, artifact_id, customer_id
+    ):
         return artifact, SOURCE_APPROVED
     return None, None

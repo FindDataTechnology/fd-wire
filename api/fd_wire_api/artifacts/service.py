@@ -552,6 +552,18 @@ def publish_artifact(
     # 生效模式按 kind 分流：纯数据观测类看板可在配置里降级为 warn（见
     # EvidenceGateSettings.kind_overrides 的理由）。显式传入的 gate_mode 优先级最高，
     # 测试注入行为不变。
+    _run_evidence_gate(db, artifact, info_store=info_store, gate_mode=gate_mode)
+    return _transition(db, artifact, action="publish", customer_id=customer_id)
+
+
+def _run_evidence_gate(
+    db: Session,
+    artifact: Artifact,
+    *,
+    info_store: InfoStore | None = None,
+    gate_mode: str | None = None,
+) -> None:
+    """证据发布门（publish 与 republish 共用，规则零漂移）。"""
     mode = gate_mode or get_evidence_gate_settings().mode_for(artifact.kind)
     if mode != GATE_OFF:
         spec = current_spec(db, artifact)
@@ -617,7 +629,43 @@ def publish_artifact(
                         ensure_ascii=False,
                     ),
                 )
-    return _transition(db, artifact, action="publish", customer_id=customer_id)
+
+
+def republish_artifact(
+    db: Session,
+    artifact: Artifact,
+    *,
+    customer_id: str,
+    info_store: InfoStore | None = None,
+    gate_mode: str | None = None,
+) -> Artifact:
+    """重新发布：published 产物的当前版本过证据门后重指发布锚点。
+
+    市场读面按 ``published_version`` 取版本，因此发布后编辑出的 v+1 只有
+    经本入口（而非普通 PUT / 可见性变更）才对外可见。
+    """
+    if artifact.status != ArtifactStatus.published.value:
+        raise InvalidStatusTransition(
+            f"产物 {artifact.id} 当前状态 {artifact.status} 不允许 republish"
+            "——请先发布（draft → published）"
+        )
+    _run_evidence_gate(db, artifact, info_store=info_store, gate_mode=gate_mode)
+    artifact.published_version = artifact.version
+    artifact.published_at = datetime.now(timezone.utc).replace(tzinfo=None)
+    artifact.updated_at = artifact.published_at
+    history = list(artifact.status_history or [])
+    history.append(
+        {
+            "status": artifact.status,
+            "at": utc_now_iso(),
+            "by": operator_label(customer_id),
+            "note": f"重新发布（republish，锚点 → v{artifact.version}）",
+        }
+    )
+    artifact.status_history = history
+    db.commit()
+    db.refresh(artifact)
+    return artifact
 
 
 def archive_artifact(db: Session, artifact: Artifact, *, customer_id: str) -> Artifact:

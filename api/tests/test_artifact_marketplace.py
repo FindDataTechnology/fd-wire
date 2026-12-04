@@ -1077,3 +1077,150 @@ def test_q13_non_sensitive_change_no_interlock(client, ai_session, ds_session) -
     assert "auto_reverted_visibility" not in resp.json()
     view = client.get(f"/api/v1/datasets/{ds_id}/visibility", headers=OWNER).json()
     assert view["visibility"] == "market"  # 档位未动
+
+
+# ------------------------------- 已发布锚点 / 收窄失效（安全回归）
+
+
+def _publish_v1(client, ai_session, *, allow_copy: bool = True) -> int:
+    artifact = make_artifact(client, ai_session)
+    aid = artifact["id"]
+    resp = put_visibility(
+        client,
+        aid,
+        {"visibility": "market", "access_mode": "open", "allow_copy": allow_copy},
+    )
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["published_version"] == 1
+    client.post(f"/api/v1/market/artifacts/{aid}/subscribe", headers=CONSUMER_H)
+    return aid
+
+
+def test_market_serves_published_anchor_not_latest(client, ai_session) -> None:
+    """发布后编辑出 v2：市场 list/detail/render/copy 仍只服务锚点 v1；
+    republish 过门后锚点才指到 v2。旧实现服务最新 v2 ⇒ 本用例先红。"""
+    aid = _publish_v1(client, ai_session)
+    v1 = client.get(
+        f"/api/v1/market/artifacts/{aid}/render", headers=CONSUMER_H
+    ).json()
+    assert v1["version"] == 1
+
+    v2_spec = {
+        **copy.deepcopy(DASH_SPEC),
+        "title": "v2 未审标题",
+        "description": "未审v2内容",
+        "spec": {
+            "panels": copy.deepcopy(DASH_SPEC["spec"]["panels"])
+            + [{"id": "p3", "type": "kpi", "title": "未审新面板", "span": 1}]
+        },
+    }
+    resp = client.put(
+        f"/api/v1/artifacts/{aid}", json={"spec": v2_spec}, headers=OWNER
+    )
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["version"] == 2
+
+    # list 卡片版本 = 锚点，不是最新
+    items = client.get("/api/v1/market/artifacts", headers=CONSUMER_H).json()["items"]
+    card = next(i for i in items if i["id"] == aid)
+    assert card["version"] == 1
+
+    # detail 摘要来自锚点 v1
+    detail = client.get(
+        f"/api/v1/market/artifacts/{aid}", headers=CONSUMER_H
+    ).json()
+    assert detail["version"] == 1
+    assert detail["panel_count"] == 2
+    assert "未审v2" not in detail["description"]
+
+    # render 返回锚点 v1
+    render = client.get(
+        f"/api/v1/market/artifacts/{aid}/render", headers=CONSUMER_H
+    ).json()
+    assert render["version"] == 1
+    assert "未审v2" not in str(render["spec"])
+
+    # copy 复制锚点 v1
+    copied = client.post(
+        f"/api/v1/market/artifacts/{aid}/copy", headers=CONSUMER_H
+    )
+    assert copied.status_code == 200, copied.text
+    from fd_wire_api.artifacts.models import ArtifactVersion
+
+    latest_copy = ai_session.execute(
+        select(ArtifactVersion)
+        .where(ArtifactVersion.artifact_id == copied.json()["artifact_id"])
+        .order_by(ArtifactVersion.version.desc())
+    ).scalars().first()
+    assert "未审v2" not in str(latest_copy.spec)
+
+    # republish：过门后锚点指到 v2，订阅者才看到 v2
+    rep = client.post(f"/api/v1/artifacts/{aid}/republish", headers=OWNER)
+    assert rep.status_code == 200, rep.text
+    render2 = client.get(
+        f"/api/v1/market/artifacts/{aid}/render", headers=CONSUMER_H
+    ).json()
+    assert render2["version"] == 2
+    assert "未审v2" in str(render2["spec"])
+
+
+def test_approved_request_does_not_cross_tier_narrowing(client, ai_session) -> None:
+    """approved 申请只在 market 档放行；收窄到 directed 后失效（三面一致）。
+    旧实现跨 tier 无条件放行 ⇒ 本用例先红。"""
+    artifact = make_artifact(client, ai_session)
+    aid = artifact["id"]
+    resp = put_visibility(
+        client,
+        aid,
+        {"visibility": "market", "access_mode": "approval", "allow_copy": True},
+    )
+    assert resp.status_code == 200, resp.text
+
+    req = client.post(
+        f"/api/v1/market/artifacts/{aid}/access-requests", json={}, headers=CONSUMER_H
+    ).json()["access_request"]
+    client.post(
+        f"/api/v1/artifacts/{aid}/access-requests/{req['id']}/approve", headers=OWNER
+    )
+    # 正例①：market+approval 且已批准 ⇒ render/copy 允许
+    assert client.get(
+        f"/api/v1/market/artifacts/{aid}/render", headers=CONSUMER_H
+    ).status_code == 200
+    assert client.post(
+        f"/api/v1/market/artifacts/{aid}/copy", headers=CONSUMER_H
+    ).status_code == 200
+
+    # 收窄：directed，名单只含他人
+    resp = put_visibility(
+        client,
+        aid,
+        {"visibility": "directed", "grants": [STRANGER], "allow_copy": True},
+    )
+    assert resp.status_code == 200, resp.text
+
+    # 审批行被失效（保留审计，不物理删）
+    listing = client.get(
+        f"/api/v1/artifacts/{aid}/access-requests", headers=OWNER
+    ).json()
+    assert [r["status"] for r in listing["items"]] == ["revoked"]
+
+    # detail/render/copy 对原申请者一致拒绝
+    assert client.get(
+        f"/api/v1/market/artifacts/{aid}", headers=CONSUMER_H
+    ).status_code == 404
+    assert client.get(
+        f"/api/v1/market/artifacts/{aid}/render", headers=CONSUMER_H
+    ).status_code in (403, 404)
+    assert client.post(
+        f"/api/v1/market/artifacts/{aid}/copy", headers=CONSUMER_H
+    ).status_code in (403, 404)
+
+    # 正例②：directed 且申请者在 grant 名单 ⇒ 允许
+    put_visibility(
+        client,
+        aid,
+        {"visibility": "directed", "grants": [CONSUMER], "allow_copy": True},
+    )
+    assert client.get(
+        f"/api/v1/market/artifacts/{aid}/render", headers=CONSUMER_H
+    ).status_code == 200

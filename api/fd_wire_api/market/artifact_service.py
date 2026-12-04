@@ -156,6 +156,26 @@ def _latest_version(db: Session, artifact_id: int) -> ArtifactVersion | None:
     ).scalar_one_or_none()
 
 
+def published_version_row(
+    db: Session, artifact: Artifact
+) -> tuple[ArtifactVersion | None, str]:
+    """对外可见的版本行（*_published_version* 锚点；缺失回落最新并标注）。
+
+    市场读面（list/detail/render/copy）一律经此取版本——发布后编辑出的
+    v+1 在 republish 重指锚点并过证据门前不得对外可见。
+    """
+    if artifact.published_version is not None:
+        row = db.execute(
+            select(ArtifactVersion).where(
+                ArtifactVersion.artifact_id == artifact.id,
+                ArtifactVersion.version == artifact.published_version,
+            )
+        ).scalar_one_or_none()
+        if row is not None:
+            return row, "published"
+    return _latest_version(db, artifact.id), "latest_fallback"
+
+
 def set_visibility(
     db: Session,
     *,
@@ -191,8 +211,8 @@ def set_visibility(
     copy_flag = artifact.allow_copy if allow_copy is None else bool(allow_copy)
 
     if visibility == VISIBILITY_MARKET:
-        latest = _latest_version(db, artifact.id)
-        blocked = sensitive_bound_datasets(latest.spec if latest else None)
+        anchor_row, _ = published_version_row(db, artifact)
+        blocked = sensitive_bound_datasets(anchor_row.spec if anchor_row else None)
         if blocked:
             raise ArtifactMarketError(
                 f"绑定数据集含敏感档（{', '.join(blocked[:3])}）——"
@@ -228,6 +248,7 @@ def set_visibility(
     if same:
         return artifact  # 幂等：同值零变更
 
+    previous_visibility = artifact.visibility
     artifact.visibility = visibility
     artifact.access_mode = mode
     artifact.allow_copy = copy_flag
@@ -236,7 +257,9 @@ def set_visibility(
         artifact.published_version = None
     else:
         artifact.published_at = _utcnow_naive()
-        artifact.published_version = artifact.version
+        # 已有锚点不动：可见性变更不是发布，最新未审版本须走 republish 过门
+        if artifact.published_version is None:
+            artifact.published_version = artifact.version
 
     # 定向 grant 整表替换（非 directed 档一律清空）
     db.execute(
@@ -249,6 +272,10 @@ def set_visibility(
                 artifact_id=artifact.id, customer_id=customer_id[:64], created_at=now
             )
         )
+
+    # 收窄即失效：离开 market 档后历史审批不再授权（保留行做审计）
+    if previous_visibility == VISIBILITY_MARKET and visibility != VISIBILITY_MARKET:
+        _revoke_approved_requests(db, artifact.id, actor_sub)
 
     after = {
         "visibility": artifact.visibility,
@@ -342,6 +369,23 @@ def has_approved_request(db: Session, artifact_id: int, customer_id: str) -> boo
     )
 
 
+def _revoke_approved_requests(
+    db: Session, artifact_id: int, actor_sub: str
+) -> None:
+    """可见性收窄时失效已批申请（行保留，状态改 revoked 留审计）。"""
+    rows = db.execute(
+        select(ArtifactAccessRequest).where(
+            ArtifactAccessRequest.artifact_id == artifact_id,
+            ArtifactAccessRequest.status == "approved",
+        )
+    ).scalars().all()
+    now = _utcnow_naive()
+    for row in rows:
+        row.status = "revoked"
+        row.decided_at = now
+        row.decided_by = actor_sub[:64]
+
+
 def subscribe(db: Session, *, artifact_id: int, customer_id: str) -> dict:
     """订阅（open 档）——幂等。approval 档应走申请流。"""
     if is_subscribed(db, artifact_id, customer_id):
@@ -419,13 +463,16 @@ def copy_artifact(
                 artifact.visibility == VISIBILITY_DIRECTED
                 and has_grant(db, artifact.id, caller_customer_id)
             )
-            or has_approved_request(db, artifact.id, caller_customer_id)
+            or (
+                artifact.visibility == VISIBILITY_MARKET
+                and has_approved_request(db, artifact.id, caller_customer_id)
+            )
         ):
             raise ArtifactMarketError(
                 "需先订阅该产物才能复制", status_code=403
             )
 
-    latest = _latest_version(db, artifact.id)
+    latest, _ = published_version_row(db, artifact)
     if latest is None:
         raise ArtifactMarketError("产物无版本可复制", status_code=404)
 

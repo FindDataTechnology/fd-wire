@@ -305,6 +305,26 @@ def publish_artifact(
     return _transition(artifact_id, "publish", customer_id, db)
 
 
+@router.post("/api/v1/artifacts/{artifact_id}/republish", response_model=ArtifactDetailOut)
+def republish_artifact(
+    artifact_id: int,
+    customer_id: str = Depends(require_console_customer_id),
+    db: Session = Depends(get_db),
+) -> ArtifactDetailOut:
+    """重新发布：published 产物当前版本过证据门后重指发布锚点（未审 v+1
+    在通过前不对市场订阅者可见）。"""
+    artifact = _artifact_or_404(db, artifact_id, customer_id)
+    try:
+        artifact = service.republish_artifact(
+            db, artifact, customer_id=customer_id
+        )
+    except service.InvalidStatusTransition as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except service.InvalidArtifactSpec as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return artifact_detail(artifact, service.current_spec(db, artifact))
+
+
 @router.post("/api/v1/artifacts/{artifact_id}/archive", response_model=ArtifactDetailOut)
 def archive_artifact(
     artifact_id: int,

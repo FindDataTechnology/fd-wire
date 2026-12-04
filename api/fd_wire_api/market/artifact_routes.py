@@ -25,7 +25,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from ..artifacts.models import Artifact, ArtifactAccessRequest, ArtifactVersion
+from ..artifacts.models import Artifact, ArtifactAccessRequest
 from ..assets.routes import require_asset_editor
 from ..billing.models import Customer
 from ..console.auth import require_console_customer_id
@@ -479,12 +479,7 @@ def render_market_artifact(
             )
         raise HTTPException(status_code=404, detail=f"产物 {artifact_id} 不存在")
 
-    latest = db.execute(
-        select(ArtifactVersion)
-        .where(ArtifactVersion.artifact_id == artifact_id)
-        .order_by(ArtifactVersion.version.desc())
-        .limit(1)
-    ).scalar_one_or_none()
+    latest, version_source = service.published_version_row(db, artifact)
     if latest is None:
         raise HTTPException(status_code=404, detail="产物无版本可渲染")
 
@@ -503,6 +498,7 @@ def render_market_artifact(
         "kind": artifact.kind,
         "title": artifact.title,
         "version": latest.version,
+        "version_source": version_source,
         "spec": spec,
         # Q3/Q9：快照时间如实呈现（缺失 → None，前端显「未知」），不自动刷新
         "refreshed_at": refreshed_at if isinstance(refreshed_at, str) else None,
