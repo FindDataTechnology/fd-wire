@@ -503,6 +503,18 @@ def _register_derived_child(
     child_key = str(engine_result.get("dataset_key") or "")
     if not child_key:
         raise HTTPException(status_code=502, detail="引擎派生未返回 dataset_key")
+    # 全部父集（主父 + DAG parents + 额外父）：子集可见性取最严——
+    # 任一父 restricted ⇒ 子集 restricted，否则沿用主父（缺省 team）。
+    full_parents: list[Dataset] = [source]
+    full_parents.extend(parents or [])
+    full_parents.extend(extra_parents or [])
+    if any(
+        (getattr(p, "acl_mode", None) or acl.ACL_MODE_TEAM) == acl.ACL_MODE_RESTRICTED
+        for p in full_parents
+    ):
+        child_acl = acl.ACL_MODE_RESTRICTED
+    else:
+        child_acl = getattr(source, "acl_mode", None) or acl.ACL_MODE_TEAM
     dataset = Dataset(
         customer_id=principal.customer_id,
         key=child_key,
@@ -514,9 +526,9 @@ def _register_derived_child(
         row_count=int(engine_result.get("rows") or 0),
         size_bytes=0,
         sync_status="ok",
-        # 子集可见性不得宽于父集：受限 base ⇒ 受限子集（否则一次派生就把
-        # restricted 内容放大成全队可读）。team base 仍落默认 team。
-        acl_mode=getattr(source, "acl_mode", None) or acl.ACL_MODE_TEAM,
+        # 子集可见性不得宽于任一父集：受限父 ⇒ 受限子集（否则一次派生就把
+        # restricted 内容放大成全队可读）。
+        acl_mode=child_acl,
     )
     db.add(dataset)
     _commit(db)
@@ -525,9 +537,6 @@ def _register_derived_child(
     # 唯一数据源，本函数是全部派生路径的统一收口（derive/join/link/管线步骤）。
     # link 的右父经 extra_parents 传入（调用点现成）；DAG 多输入经 parents 传
     # 完整父集；去重（自环/重复输入合并为一条）。
-    full_parents: list[Dataset] = [source]
-    full_parents.extend(parents or [])
-    full_parents.extend(extra_parents or [])
     _register_parent_refs(
         db,
         customer_id=principal.customer_id,

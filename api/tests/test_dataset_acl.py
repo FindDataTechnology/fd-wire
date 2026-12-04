@@ -50,6 +50,8 @@ from fd_wire_api.datasets.ingest import (
     TOOL_OVERVIEW,
     TOOL_PREVIEW,
     TOOL_QUERY,
+    TOOL_SQL,
+    TOOL_UNION,
     TOOL_WINDOW,
     TOOL_WRITE_BATCH,
     get_engine_client_factory,
@@ -128,6 +130,10 @@ class FakeEngine:
                 "kind": "window",
             }
         if tool == TOOL_LINK:
+            return {"rows": 2}
+        if tool == TOOL_UNION:
+            return {"rows": 2}
+        if tool == TOOL_SQL:
             return {"rows": 2}
         if tool == TOOL_DELETE:
             return {"deleted": True}
@@ -903,6 +909,78 @@ def test_default_team_mode_is_byte_compatible(env):
     access = client.get(f"/api/v1/datasets/{dataset.id}/access", headers=OWNER)
     assert access.status_code == 200
     assert access.json() == {"mode": "team", "grants": []}
+
+
+# ------------------------------------------------- 多父派生（最严 ACL）
+
+
+def test_union_child_inherits_strictest_parent_acl(env):
+    """union team + restricted（仅 view）⇒ 子集 restricted（旧实现取主父 team ⇒ 红）。"""
+    client, db = env["client"], env["db"]
+    left = seed_dataset(db, key="team_left")
+    right = seed_dataset(db, key="restricted_right", acl_mode="restricted")
+    add_grant(db, right, EDITOR_SUB, "view")
+
+    resp = client.post(
+        f"/api/v1/datasets/{left.id}/union",
+        json={"name": "merged", "right_dataset_id": right.id, "on": "by_name"},
+        headers=EDITOR,
+    )
+    assert resp.status_code == 201, resp.text
+    child = db.get(Dataset, resp.json()["id"])
+    assert child is not None and child.acl_mode == "restricted"
+
+
+def test_sql_child_inherits_strictest_parent_acl(env):
+    """SQL 多表同上：任一附加父 restricted ⇒ 子集 restricted（旧实现 team ⇒ 红）。"""
+    client, db = env["client"], env["db"]
+    base = seed_dataset(db, key="team_base")
+    secret = seed_dataset(db, key="restricted_secret", acl_mode="restricted")
+    add_grant(db, secret, EDITOR_SUB, "view")
+
+    resp = client.post(
+        f"/api/v1/datasets/{base.id}/sql",
+        json={
+            "name": "sql_out",
+            "sql": "select * from {t}",
+            "tables": [{"name": "t", "dataset_key": secret.key}],
+        },
+        headers=EDITOR,
+    )
+    assert resp.status_code == 201, resp.text
+    child = db.get(Dataset, resp.json()["id"])
+    assert child is not None and child.acl_mode == "restricted"
+
+
+def test_union_all_team_parents_stays_team(env):
+    """正例：全 team 父 ⇒ 子集 team（不被最严规则误伤）。"""
+    client, db = env["client"], env["db"]
+    left = seed_dataset(db, key="team_a")
+    right = seed_dataset(db, key="team_b")
+
+    resp = client.post(
+        f"/api/v1/datasets/{left.id}/union",
+        json={"name": "merged", "right_dataset_id": right.id, "on": "by_name"},
+        headers=EDITOR,
+    )
+    assert resp.status_code == 201, resp.text
+    child = db.get(Dataset, resp.json()["id"])
+    assert child.acl_mode == "team"
+
+
+def test_single_parent_derive_unchanged(env):
+    """正例：单父 derive 行为不变（team 父 ⇒ team 子）。"""
+    client, db = env["client"], env["db"]
+    base = seed_dataset(db, key="team_single")
+
+    resp = client.post(
+        f"/api/v1/datasets/{base.id}/derive",
+        json={"name": "derived"},
+        headers=EDITOR,
+    )
+    assert resp.status_code == 201, resp.text
+    child = db.get(Dataset, resp.json()["id"])
+    assert child.acl_mode == "team"
 
 
 # ------------------------------------------------- 管线路径（restricted ACL）
