@@ -38,6 +38,7 @@
 
 from __future__ import annotations
 
+import logging
 from datetime import datetime, timezone
 
 from fastapi import HTTPException
@@ -64,6 +65,8 @@ from .models import (
     TransformPipelineSlot,
     TransformPipelineVersion,
 )
+
+logger = logging.getLogger(__name__)
 
 #: 步骤类型白名单（v1 线性链三原语 + wire-transform-operators 四算子与 SQL
 #: + wire-window-operator 窗口算子）
@@ -448,6 +451,99 @@ def _link_key_columns(params: dict, side: str) -> list[str]:
     return []
 
 
+#: 数值同族类型——跨 INTEGER/REAL 的连接在 SQL 数值比较下可成立，不算不兼容
+_NUMERIC_TYPES = {"INTEGER", "REAL"}
+
+
+def _column_type(dataset: Dataset, column: str) -> str | None:
+    """从数据集列图（columns_json）读某列声明类型；缺列 → None。
+
+    类型推断是**整列保守**的（uploads.infer_type）：纯数值含前导零的列
+    仍是 INTEGER（``"01" → 1``），只有混入非数值文本才落 TEXT——因此
+    TEXT↔数值 的不一致才是真实错配信号。
+    """
+    for entry in dataset.columns_json or []:
+        if isinstance(entry, dict) and str(entry.get("name")) == column:
+            value = str(entry.get("type") or "").strip().upper()
+            return value or None
+    return None
+
+
+def _key_type_mismatches(
+    left: Dataset,
+    left_cols: list[str],
+    right: Dataset,
+    right_cols: list[str],
+) -> list[tuple[str, str, str, str]]:
+    """逐连接键比对左右声明类型；返回不兼容的 (左列,左型,右列,右型)。
+
+    TEXT↔{(INTEGER,REAL)} 为不兼容（SQL 亲和性下等值不成立）；同型或
+    INTEGER↔REAL 视为兼容。任一侧缺类型 → 无从判定，跳过（不误报）。
+    """
+    mismatches: list[tuple[str, str, str, str]] = []
+    for left_col, right_col in zip(left_cols, right_cols):
+        left_type = _column_type(left, left_col)
+        right_type = _column_type(right, right_col)
+        if left_type is None or right_type is None or left_type == right_type:
+            continue
+        if left_type in _NUMERIC_TYPES and right_type in _NUMERIC_TYPES:
+            continue
+        mismatches.append((left_col, left_type, right_col, right_type))
+    return mismatches
+
+
+def _describe_key_types(mismatches: list[tuple[str, str, str, str]]) -> str:
+    return "；".join(
+        f"左 {lc}({lt}) ↔ 右 {rc}({rt})" for lc, lt, rc, rt in mismatches
+    )
+
+
+def _check_link_row_sanity(
+    *,
+    left: Dataset,
+    left_cols: list[str],
+    right: Dataset,
+    right_cols: list[str],
+    joined_rows: int,
+) -> None:
+    """link 结果行数 sanity：确证不可信时抛 StepFailure（→ 步骤 failed）。
+
+    LEFT JOIN 语义下 join 键不匹配不会报错，只会让右列全 NULL / 行数不增，
+    步骤却记 success。这里抓两种可确证形态（输入均非空时）：
+    - 产出 0 行 → failed；
+    - 连接键类型不兼容（TEXT↔数值）且行数未增（== 左行数）→ 零匹配、
+      右列全 NULL → failed。类型兼容或行数有增则放行（不误伤正确连接）。
+    """
+    left_rows = int(left.row_count or 0)
+    right_rows = int(right.row_count or 0)
+    if left_rows <= 0 or right_rows <= 0:
+        return
+    if joined_rows == 0:
+        raise StepFailure(
+            f"link 产出 0 行（左 {left_rows} 行、右 {right_rows} 行均非空）："
+            "连接未匹配任何行，可能因连接键取值/类型不一致或过滤过严——"
+            "步骤记为失败而非成功。"
+        )
+    mismatches = _key_type_mismatches(left, left_cols, right, right_cols)
+    if mismatches and joined_rows == left_rows:
+        detail = _describe_key_types(mismatches)
+        raise StepFailure(
+            f"link 右列可能全为 NULL：连接键类型不兼容（{detail}），"
+            f"LEFT JOIN 保留左 {left_rows} 行但零匹配——SQL 亲和性下"
+            'TEXT 与数值不会等值（如 "01" ≠ 1）。请让两侧键同型后重跑；'
+            "步骤记为失败而非成功。"
+        )
+    if mismatches:
+        # 类型不兼容但行数确有增长：说明实际值可比，记录告警不阻断
+        logger.warning(
+            "link 连接键声明类型不兼容但连接产生了行（%s）：行数 %d > 左 %d，"
+            "按实际结果放行",
+            _describe_key_types(mismatches),
+            joined_rows,
+            left_rows,
+        )
+
+
 def _create_step_output(
     db: Session,
     *,
@@ -584,6 +680,17 @@ def _create_step_output(
             "actor": _actor(pipeline.customer_id),
             "channel": principal.channel,
         },
+    )
+    # 行数 sanity（wire-transform-pipelines）：link 为 LEFT JOIN，左行全保留；
+    # 两输入均非空时「0 行」或「行数不增但连接键类型不兼容（SQL 亲和性下
+    # 必然零匹配→右列全 NULL）」即真实失败，不得记 success。类型预检在运行
+    # 期做（中间步骤 schema 建管线时尚不存在），不硬拒——只在确证零匹配时失败。
+    _check_link_row_sanity(
+        left=input_dataset,
+        left_cols=left_column,
+        right=right_dataset,
+        right_cols=right_column,
+        joined_rows=int(result.get("rows") or 0),
     )
     child = _register_derived_child(
         db,

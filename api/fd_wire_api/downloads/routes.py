@@ -21,6 +21,7 @@ deploy/README.md「连接器取件与晋升」）；端点只做**读取 + 一�
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -73,6 +74,49 @@ def _not_configured() -> HTTPException:
     )
 
 
+#: 流式哈希分块（1MiB，内存有界；连接器二进制数十 MB 级）
+_HASH_CHUNK_BYTES = 1024 * 1024
+
+
+def _file_digest(path: Path) -> tuple[int, str]:
+    """流式算磁盘字节的 (size, sha256)——不整文件入内存。
+
+    shortcut: 每次请求现算（读 50MB 级二进制约数十毫秒，端点跑在线程池）；
+    产物明显增大时改为按 (mtime,size) 缓存的校验和。
+    """
+    digest = hashlib.sha256()
+    size = 0
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(_HASH_CHUNK_BYTES), b""):
+            digest.update(chunk)
+            size += len(chunk)
+    return size, digest.hexdigest()
+
+
+def _verify_file(
+    path: Path, expected_size: int, expected_sha256: str
+) -> tuple[int, str, str | None]:
+    """按 manifest 校验磁盘字节；返回 (实际 size, 实际 sha256, 失败原因|None)。
+
+    失败原因 ∈ ``size_mismatch`` / ``checksum_mismatch`` / ``read_error``——
+    截断、零字节、同尺寸替换都会在这里被拒，不再以旧 hash 冒充可用。
+    """
+    try:
+        size, sha = _file_digest(path)
+    except OSError:
+        return 0, "", "read_error"
+    if size != expected_size:
+        return size, sha, "size_mismatch"
+    if sha != expected_sha256.strip().lower():
+        return size, sha, "checksum_mismatch"
+    return size, sha, None
+
+
+def _entry_matches(path: Path, expected_size: int, expected_sha256: str) -> bool:
+    """清单条目的可用判定：文件在场且字节与 manifest 一致。"""
+    return path.is_file() and _verify_file(path, expected_size, expected_sha256)[2] is None
+
+
 def _read_manifest() -> tuple[Path, ConnectorManifestOut]:
     """读盘上 manifest 并做文件在场校验；不可用一律 404 且 detail 说明原因。"""
     root = _downloads_root()
@@ -95,8 +139,13 @@ def _read_manifest() -> tuple[Path, ConnectorManifestOut]:
                 filename=str(item["filename"]),
                 sha256=str(item["sha256"]),
                 size=int(item["size"]),
-                # 一致性校验：声明的文件缺失 → 该平台不可用，不影响其余条目
-                available=(root / "connector" / str(item["filename"])).is_file(),
+                # 可用性含字节校验：文件在场 **且** size/sha256 与 manifest 一致
+                #（截断/零字节/同尺寸替换都判不可用，不让旧 hash 冒充可用）
+                available=_entry_matches(
+                    root / "connector" / str(item["filename"]),
+                    int(item["size"]),
+                    str(item["sha256"]),
+                ),
             )
             for item in raw["platforms"]
         ]
@@ -154,8 +203,22 @@ def download_connector(platform: str) -> FileResponse:
                 "标记为不可用，请等待重新晋升。"
             ),
         )
+    # 下发前按 manifest 校验实际字节：截断/零字节/同尺寸替换一律 503，
+    # 绝不回显 manifest 的旧 hash 冒充该文件（wire-artifact-delivery）。
+    _, actual_sha256, reason = _verify_file(path, entry.size, entry.sha256)
+    if reason is not None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=(
+                f"平台 {platform} 的产物与 manifest 不一致（{reason}）："
+                f"manifest 声明 size={entry.size}/sha256={entry.sha256}，"
+                "实际字节不匹配——该发布件已损坏或被替换，"
+                "请按 deploy/README.md「连接器取件与晋升」重新晋升。"
+            ),
+        )
     return FileResponse(
         path,
         filename=entry.filename,
-        headers={"X-Checksum-Sha256": entry.sha256},
+        # 头取实际字节的 hash（已与 manifest 校验一致）
+        headers={"X-Checksum-Sha256": actual_sha256},
     )

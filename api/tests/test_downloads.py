@@ -200,3 +200,71 @@ def test_public_no_auth_header_required(tmp_path, monkeypatch) -> None:
         "/api/v1/downloads/connector/manifest.json"
     ).json()
     assert manifest_body["version"] == "sha-public1"
+
+
+# ---------------------------------- 下载完整性：字节必须与 manifest 一致
+
+
+def _write_manifest_and_file(root, *, declared_payload: bytes, actual_payload: bytes, **_) -> dict:
+    """写一个连接器文件 + manifest（manifest 按 declared_payload 登记）。"""
+    entry = _platform_entry(
+        root,
+        filename="fd-wire-connector-linux-amd64",
+        platform="linux-amd64",
+        payload=declared_payload,
+    )
+    # 用实际（可能损坏）字节覆盖磁盘文件，manifest 仍声明 good 的 size/sha
+    (root / "connector" / entry["filename"]).write_bytes(actual_payload)
+    _write_manifest(root, version="sha-abc1234", platforms=[entry])
+    return entry
+
+
+def test_truncated_file_unavailable_and_download_503_size_mismatch(
+    tmp_path, monkeypatch
+) -> None:
+    """截断/零字节文件：manifest 仍声明完整字节 ⇒ available=false + 下载 503。"""
+    monkeypatch.setenv("FD_WIRE_DOWNLOADS_DIR", str(tmp_path))
+    full = b"\x7fELF-full-connector-bytes-" * 64
+    _write_manifest_and_file(
+        tmp_path, declared_payload=full, actual_payload=full[:20]
+    )
+    manifest = client.get("/api/v1/downloads/connector/manifest.json")
+    assert manifest.status_code == 200
+    assert manifest.json()["platforms"][0]["available"] is False
+    binary = client.get("/api/v1/downloads/connector/linux-amd64")
+    assert binary.status_code == 503
+    assert "size_mismatch" in binary.json()["detail"]
+
+
+def test_same_size_replaced_file_unavailable_and_download_503_checksum(
+    tmp_path, monkeypatch
+) -> None:
+    """同尺寸但内容被替换：sha256 不符 ⇒ available=false + 下载 503 checksum。"""
+    monkeypatch.setenv("FD_WIRE_DOWNLOADS_DIR", str(tmp_path))
+    good = b"A" * 4096
+    evil = b"B" * 4096  # 与 good 同尺寸、不同内容
+    entry = _write_manifest_and_file(
+        tmp_path, declared_payload=good, actual_payload=evil
+    )
+    assert entry["size"] == len(evil)
+    manifest = client.get("/api/v1/downloads/connector/manifest.json")
+    assert manifest.json()["platforms"][0]["available"] is False
+    binary = client.get("/api/v1/downloads/connector/linux-amd64")
+    assert binary.status_code == 503
+    assert "checksum_mismatch" in binary.json()["detail"]
+
+
+def test_served_header_hashes_actual_bytes(tmp_path, monkeypatch) -> None:
+    """匹配时头取实际字节的 hash（测试直接算 content 的 sha256 比对）。"""
+    monkeypatch.setenv("FD_WIRE_DOWNLOADS_DIR", str(tmp_path))
+    payload = b"\x7fELF-verified-bytes"
+    _write_manifest_and_file(
+        tmp_path, declared_payload=payload, actual_payload=payload
+    )
+    binary = client.get("/api/v1/downloads/connector/linux-amd64")
+    assert binary.status_code == 200
+    assert binary.content == payload
+    assert (
+        binary.headers["x-checksum-sha256"]
+        == hashlib.sha256(binary.content).hexdigest()
+    )

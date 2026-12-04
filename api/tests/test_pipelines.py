@@ -70,7 +70,9 @@ from test_datasets_common import (
     CUST_HEADERS,
     INTERNAL_TOKEN,
     FakeEngine,
+    create_upload_dataset,
     make_uploaded_dataset,
+    upload_csv,
 )
 
 SUB_EDITOR = "sub-pipe-editor"
@@ -855,3 +857,87 @@ class TestScheduling:
             ).json()["enabled"]
             is True
         )
+
+
+# ── link 行数 sanity 与连接键类型预检 ─────────────────────────────────
+
+
+def _upload(env, csv: str, name: str) -> dict:
+    up = upload_csv(env, csv)
+    assert up.status_code == 201, up.text
+    created = create_upload_dataset(env, up.json()["upload_id"], name=name)
+    assert created.status_code == 201, created.text
+    return created.json()
+
+
+def _run_single_link(env, *, base, right, left_col, right_col):
+    steps = [
+        {
+            "name": "关联",
+            "op": "link",
+            "params": {
+                "right_dataset_id": right["id"],
+                "left_column": left_col,
+                "right_column": right_col,
+            },
+        }
+    ]
+    pipe = make_pipeline(env, base=base, steps=steps)
+    return run(env, pipe["id"])
+
+
+class TestLinkRowSanity:
+    def test_zero_row_link_marks_step_failed(self, env):
+        """两输入非空、link 产出 0 行 ⇒ 步骤 failed（旧实现记 success）。"""
+        left = _upload(env, "id\n1\n2\n3\n", "左")
+        right = _upload(env, "id\n1\n2\n3\n", "右")
+        env.fake.link_result = {"rows": 0}
+        resp = _run_single_link(env, base=left, right=right, left_col="id", right_col="id")
+        assert resp.status_code == 200, resp.text
+        body = resp.json()
+        assert body["run"]["status"] == "failed"
+        assert body["steps"][0]["status"] == "failed"
+        assert "0 行" in body["steps"][0]["error_text"]
+
+    def test_text_vs_integer_all_null_join_marks_failed(self, env):
+        """左 TEXT（混入文本的 code 列）vs 右 INTEGER、行数不增 ⇒ 右列全 NULL ⇒ failed。
+
+        真实上传形态：混入 ``A02`` 的 code 列被保守推断为 TEXT。
+        """
+        left = _upload(env, "code\n01\nA02\n03\n", "左")  # mixed ⇒ TEXT
+        right = _upload(env, "id\n1\n2\n3\n", "右")  # INTEGER
+        assert left["columns"][0]["type"] == "TEXT"
+        assert right["columns"][0]["type"] == "INTEGER"
+        env.fake.link_result = {"rows": 3}  # LEFT JOIN 保留全部左行 = 零匹配
+        resp = _run_single_link(env, base=left, right=right, left_col="code", right_col="id")
+        body = resp.json()
+        assert body["run"]["status"] == "failed"
+        assert body["steps"][0]["status"] == "failed"
+        assert "类型不兼容" in body["steps"][0]["error_text"]
+
+    def test_compatible_types_join_succeeds(self, env):
+        """同型键正常连接不误伤：rows == 左行数也放行。"""
+        left = _upload(env, "id\n1\n2\n3\n", "左")
+        right = _upload(env, "id\n1\n2\n3\n", "右")
+        env.fake.link_result = {"rows": 3}
+        resp = _run_single_link(env, base=left, right=right, left_col="id", right_col="id")
+        body = resp.json()
+        assert body["run"]["status"] == "success"
+        assert body["steps"][0]["status"] == "success"
+
+    def test_leading_zero_numeric_column_is_integer_not_false_mismatch(self, env):
+        """前导零纯数值列（"01"）推断为 INTEGER，与 INTEGER 右键同型——不误伤。"""
+        left = _upload(env, "code\n01\n02\n03\n", "左")
+        right = _upload(env, "id\n1\n2\n3\n", "右")
+        assert left["columns"][0]["type"] == "INTEGER"  # "01" → INTEGER
+        env.fake.link_result = {"rows": 3}
+        resp = _run_single_link(env, base=left, right=right, left_col="code", right_col="id")
+        assert resp.json()["steps"][0]["status"] == "success"
+
+    def test_type_mismatch_but_rows_grow_succeeds(self, env):
+        """声明类型不兼容但连接确有行增长 ⇒ 实际值可比，按结果放行（仅告警）。"""
+        left = _upload(env, "code\n01\nA02\n03\n", "左")
+        right = _upload(env, "id\n1\n2\n3\n", "右")
+        env.fake.link_result = {"rows": 6}  # > 左 3 行，说明确有匹配
+        resp = _run_single_link(env, base=left, right=right, left_col="code", right_col="id")
+        assert resp.json()["steps"][0]["status"] == "success"
