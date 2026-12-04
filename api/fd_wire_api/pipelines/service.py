@@ -406,6 +406,8 @@ def _bind_slot(
     *,
     node_key: str | None = None,
 ) -> None:
+    from ..data_plane.data_routes import _commit  # noqa: PLC0415
+
     db.add(
         TransformPipelineSlot(
             pipeline_id=pipeline_id,
@@ -415,7 +417,7 @@ def _bind_slot(
             node_key=node_key,
         )
     )
-    db.commit()
+    _commit(db)
 
 
 def _error_text(exc: Exception) -> str:
@@ -703,6 +705,50 @@ def _create_step_output(
         origin="link",
     )
     _sync_columns_and_size(db, child, engine_factory, principal)
+    return child
+
+
+def _create_and_bind_step_output(
+    db: Session,
+    *,
+    pipeline,
+    version: int,
+    seq: int,
+    step: dict,
+    input_dataset: Dataset,
+    engine_factory: EngineClientFactory,
+    principal: DataPlanePrincipal,
+    extra_parents: list[Dataset] | None = None,
+    node_key: str | None = None,
+) -> Dataset:
+    """首跑建集 + 绑槽 **同事务**：任一步失败即回滚，不留无引用的孤儿数据集。
+
+    派生注册/父边/列体量回填在 ``defer_commit()`` 内只 flush，全部成功后才
+    一次 commit；失败 rollback 后重抛，调用方如实记 failed（重试从干净状态
+    再建，不会累积孤儿）。
+    """
+    from ..data_plane.data_routes import defer_commit  # noqa: PLC0415
+
+    with defer_commit():
+        try:
+            child = _create_step_output(
+                db,
+                pipeline=pipeline,
+                version=version,
+                seq=seq,
+                step=step,
+                input_dataset=input_dataset,
+                engine_factory=engine_factory,
+                principal=principal,
+                extra_parents=extra_parents,
+            )
+            _bind_slot(
+                db, pipeline.id, version, seq, child.id, node_key=node_key
+            )
+        except Exception:
+            db.rollback()
+            raise
+        db.commit()
     return child
 
 

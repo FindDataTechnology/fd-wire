@@ -40,6 +40,7 @@ from fd_wire_api.datasets.ingest import (
     EngineCallError,
     TOOL_DERIVE,
     TOOL_DERIVE_REFRESH,
+    TOOL_OVERVIEW,
     TOOL_UNION,
     get_engine_client_factory,
 )
@@ -791,3 +792,53 @@ class TestCancel:
         assert nodes["A"]["status"] == "succeeded"  # 在飞节点跑完，输出保留
         assert nodes["B"]["status"] == "skipped"
         assert nodes["A"]["output_dataset_id"]
+
+
+class TestDerivedChildAtomicity:
+    """建集 + 绑槽同事务：建集后同步失败不留孤儿（旧实现留 X、重试再建 ⇒ 红）。"""
+
+    def test_sync_failure_leaves_no_orphan_dataset(self, env):
+        env.fake.fail_counts[TOOL_OVERVIEW] = 1  # 建集成功、列体量回填失败
+        pipeline = make_pipeline(
+            env,
+            steps=[{"name": "A", "op": "derive", "inputs": ["base"], "params": {}}],
+            name="孤儿",
+        )
+        body = run(env, pipeline["id"]).json()
+        assert body["run"]["status"] == "failed", body
+        with get_datasets_session() as db:
+            derived = (
+                db.execute(select(Dataset).where(Dataset.source_kind == "derived"))
+                .scalars()
+                .all()
+            )
+            assert derived == []  # 失败回滚：无无引用数据集残留
+            assert db.execute(select(TransformPipelineSlot)).scalars().all() == []
+
+    def test_failed_attempt_then_retry_yields_single_dataset(self, env, monkeypatch):
+        set_pipeline_env(monkeypatch, PIPELINE_RETRY_BACKOFF_SECONDS="0")
+        env.fake.fail_counts[TOOL_OVERVIEW] = 1
+        pipeline = make_pipeline(
+            env,
+            steps=[
+                {
+                    "name": "A",
+                    "op": "derive",
+                    "inputs": ["base"],
+                    "retries": 1,
+                    "params": {},
+                }
+            ],
+            name="重试孤儿",
+        )
+        body = run(env, pipeline["id"]).json()
+        assert body["run"]["status"] == "success", body
+        with get_datasets_session() as db:
+            derived = (
+                db.execute(select(Dataset).where(Dataset.source_kind == "derived"))
+                .scalars()
+                .all()
+            )
+            assert len(derived) == 1  # 失败尝试被回滚，重试只留一份
+            slots = db.execute(select(TransformPipelineSlot)).scalars().all()
+            assert len(slots) == 1

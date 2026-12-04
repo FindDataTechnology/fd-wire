@@ -455,8 +455,7 @@ def _run_linear(
     """
     from .service import (
         StepFailure,
-        _bind_slot,
-        _create_step_output,
+        _create_and_bind_step_output,
         _error_text,
         _slot_for,
     )
@@ -523,7 +522,7 @@ def _run_linear(
                 source = db.get(Dataset, input_id)
                 if source is None or source.customer_id != pipeline.customer_id:
                     raise StepFailure(f"步骤 {seq} 输入数据集不存在: {input_id}")
-                child = _create_step_output(
+                child = _create_and_bind_step_output(
                     db,
                     pipeline=pipeline,
                     version=version_no,
@@ -532,9 +531,7 @@ def _run_linear(
                     input_dataset=source,
                     engine_factory=engine_factory,
                     principal=principal,
-                )
-                _bind_slot(
-                    db, pipeline.id, version_no, seq, child.id, node_key=node.key
+                    node_key=node.key,
                 )
                 output_id = child.id
                 row_count = child.row_count
@@ -954,8 +951,7 @@ def _run_node_body(
     """单节点一次尝试：槽位已绑定 → 统一路刷新；未绑定 → 既有原语创建。"""
     from .service import (
         StepFailure,
-        _bind_slot,
-        _create_step_output,
+        _create_and_bind_step_output,
         _slot_for,
     )
 
@@ -979,7 +975,7 @@ def _run_node_body(
     if not sources:
         raise StepFailure(f"步骤 {node.seq} 无输入数据集")
 
-    child = _create_step_output(
+    child = _create_and_bind_step_output(
         session,
         pipeline=pipeline_ref,
         version=version_no,
@@ -989,9 +985,7 @@ def _run_node_body(
         extra_parents=sources[1:] or None,
         engine_factory=engine_factory,
         principal=principal,
-    )
-    _bind_slot(
-        session, pipeline_ref.id, version_no, node.seq, child.id, node_key=node.key
+        node_key=node.key,
     )
     return child.id, child.row_count
 

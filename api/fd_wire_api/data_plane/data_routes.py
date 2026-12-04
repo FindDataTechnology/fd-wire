@@ -22,6 +22,8 @@ metering_records——D7 口径），derive/join/batchWrite/加列等 cell 耦�
 from __future__ import annotations
 
 import json
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -65,6 +67,29 @@ from ..datasets.schemas import ColumnIn, DatasetOut
 from .auth import DataPlanePrincipal, ensure_dataset_allowed, require_data_plane_principal
 
 router = APIRouter(tags=["data-plane"])
+
+#: 派生事务延后提交开关：管线执行（建集 + 绑槽）需要原子提交，期间
+#: 注册/父边/列体量回填只 flush，由执行器统一 commit（失败则 rollback，
+#: 不留无引用的孤儿数据集）。默认 False = 既有行为逐字不变。
+_DEFER_COMMIT: ContextVar[bool] = ContextVar("fd_wire_defer_commit", default=False)
+
+
+def _commit(db: Session) -> None:
+    """按延后开关提交（延后中只 flush，由外层事务收口）。"""
+    if _DEFER_COMMIT.get():
+        db.flush()
+    else:
+        db.commit()
+
+
+@contextmanager
+def defer_commit():
+    """在块内把 ``_commit`` 降级为 flush；退出即恢复（不自动提交/回滚）。"""
+    token = _DEFER_COMMIT.set(True)
+    try:
+        yield
+    finally:
+        _DEFER_COMMIT.reset(token)
 
 
 # ── 请求体（契约 = 引擎工具入参同形，附录 A）─────────────────────────
@@ -455,7 +480,7 @@ def _register_parent_refs(
                 origin=origin,
             )
         )
-    db.commit()
+    _commit(db)
 
 
 def _register_derived_child(
@@ -494,7 +519,7 @@ def _register_derived_child(
         acl_mode=getattr(source, "acl_mode", None) or acl.ACL_MODE_TEAM,
     )
     db.add(dataset)
-    db.commit()
+    _commit(db)
     db.refresh(dataset)
     # 父集边登记（wire-sensitivity-propagation 任务 1.2）：有效敏感度闭包的
     # 唯一数据源，本函数是全部派生路径的统一收口（derive/join/link/管线步骤）。
@@ -566,7 +591,7 @@ def _sync_columns_and_size(
         dataset.columns_json = result["columns"]
     dataset.row_count = int(result.get("rows") or 0)
     dataset.size_bytes = int(result.get("size_bytes") or 0)
-    db.commit()
+    _commit(db)
 
 
 @router.post("/api/v1/datasets/{dataset_id}/join", response_model=DatasetOut, status_code=201)
