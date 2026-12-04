@@ -45,6 +45,7 @@ from fd_wire_api.datasets.ingest import (
     TOOL_CORRECTION_LIST,
     TOOL_DELETE,
     TOOL_DERIVE,
+    TOOL_DERIVE_REFRESH,
     TOOL_LINK,
     TOOL_OVERVIEW,
     TOOL_PREVIEW,
@@ -118,6 +119,8 @@ class FakeEngine:
             return {"corrections": []}
         if tool == TOOL_DERIVE:
             return {"dataset_key": arguments["child_key"], "rows": 2}
+        if tool == TOOL_DERIVE_REFRESH:
+            return {"dataset_key": arguments["dataset_key"], "rows": 2}
         if tool == TOOL_WINDOW:
             return {
                 "dataset_key": arguments["child_key"],
@@ -900,3 +903,108 @@ def test_default_team_mode_is_byte_compatible(env):
     access = client.get(f"/api/v1/datasets/{dataset.id}/access", headers=OWNER)
     assert access.status_code == 200
     assert access.json() == {"mode": "team", "grants": []}
+
+
+# ------------------------------------------------- 管线路径（restricted ACL）
+
+
+def _create_pipeline(client, base, *, headers=OWNER, name="管线"):
+    return client.post(
+        "/api/v1/pipelines",
+        headers=headers,
+        json={
+            "name": name,
+            "base_dataset_id": base.id,
+            "steps": [{"name": "A", "op": "derive", "params": {}}],
+        },
+    )
+
+
+def _run_pipeline(client, pipeline_id, *, headers=OWNER):
+    return client.post(f"/api/v1/pipelines/{pipeline_id}/run", headers=headers, json={})
+
+
+def test_pipeline_create_restricted_base_without_grant_403(env):
+    """editor 无 grant 建 restricted base 管线 ⇒ 403，旧实现 201（必红）。"""
+    client, db = env["client"], env["db"]
+    salary = seed_dataset(db, key="salary", acl_mode="restricted", name="薪资")
+    resp = _create_pipeline(client, salary, headers=EDITOR)
+    assert resp.status_code == 403, resp.text
+    assert "无访问授权" in resp.json()["detail"]
+    from fd_wire_api.pipelines.models import TransformPipeline
+
+    assert db.execute(select(TransformPipeline)).scalars().all() == []
+
+
+def test_pipeline_run_restricted_base_without_grant_fails(env):
+    """owner 可建（owner 旁路）；editor 运行 ⇒ 步骤 403/run failed（旧实现 success 必红）。"""
+    client, db = env["client"], env["db"]
+    salary = seed_dataset(db, key="salary", acl_mode="restricted", name="薪资")
+    created = _create_pipeline(client, salary, headers=OWNER)
+    assert created.status_code == 201, created.text
+    pipeline_id = created.json()["id"]
+
+    resp = _run_pipeline(client, pipeline_id, headers=EDITOR)
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["run"]["status"] == "failed", body
+    assert "无访问授权" in (body["run"]["error_text"] or "")
+    assert all(step["output_dataset_id"] is None for step in body["steps"])
+
+
+def test_pipeline_run_with_grant_succeeds_and_child_restricted(env):
+    """正例：有 edit grant 的成员建/跑 ⇒ success，子集 acl_mode 继承 restricted。"""
+    client, db = env["client"], env["db"]
+    salary = seed_dataset(db, key="salary", acl_mode="restricted", name="薪资")
+    add_grant(db, salary, EDITOR_SUB, "edit")
+    created = _create_pipeline(client, salary, headers=EDITOR)
+    assert created.status_code == 201, created.text
+    resp = _run_pipeline(client, created.json()["id"], headers=EDITOR)
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["run"]["status"] == "success", body
+    child_id = body["steps"][0]["output_dataset_id"]
+    child = db.get(Dataset, child_id)
+    assert child is not None and child.acl_mode == "restricted"
+
+
+def test_scheduler_uses_creator_identity(env):
+    """schedule：创建者有 grant ⇒ success 且子集 restricted；撤销后 ⇒ fail closed。"""
+    client, db = env["client"], env["db"]
+    from fd_wire_api.datasets.models import DatasetGrant
+    from fd_wire_api.pipelines import service as pipeline_service
+    from fd_wire_api.pipelines.models import TransformPipeline
+
+    salary = seed_dataset(db, key="salary", acl_mode="restricted", name="薪资")
+    add_grant(db, salary, EDITOR_SUB, "edit")
+    created = _create_pipeline(client, salary, headers=EDITOR)
+    assert created.status_code == 201, created.text
+    pipeline = db.get(TransformPipeline, created.json()["id"])
+
+    run, steps = pipeline_service.run_pipeline(
+        db,
+        pipeline,
+        trigger=pipeline_service.TRIGGER_SCHEDULE,
+        engine_factory=lambda _cid: env["fake"],
+    )
+    assert run.status == "success", run.error_text
+    child = db.get(Dataset, steps[0].output_dataset_id)
+    assert child.acl_mode == "restricted"
+
+    # 撤销授权后同一调度身份 fail closed（不得用空身份放行）
+    grant = db.execute(
+        select(DatasetGrant).where(
+            DatasetGrant.dataset_id == salary.id,
+            DatasetGrant.logto_sub == EDITOR_SUB,
+        )
+    ).scalar_one()
+    db.delete(grant)
+    db.commit()
+    run2, _ = pipeline_service.run_pipeline(
+        db,
+        pipeline,
+        trigger=pipeline_service.TRIGGER_SCHEDULE,
+        engine_factory=lambda _cid: env["fake"],
+    )
+    assert run2.status == "failed"
+    assert "无访问授权" in (run2.error_text or "")

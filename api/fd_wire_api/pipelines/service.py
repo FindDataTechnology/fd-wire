@@ -45,6 +45,7 @@ from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 
 from ..data_plane.auth import DataPlanePrincipal
+from ..datasets import acl
 from ..datasets import service as datasets_service
 from ..datasets.ingest import EngineClientFactory
 from ..datasets.models import Dataset
@@ -203,10 +204,28 @@ def slot_dataset_name(
 # ---------------------------------------------------------------- CRUD 与版本
 
 
-def _require_base_dataset(db: Session, customer_id: str, dataset_id: str) -> Dataset:
+def _require_base_dataset(
+    db: Session,
+    customer_id: str,
+    dataset_id: str,
+    *,
+    customer: object | None = None,
+    actor_sub: str | None = None,
+    role: str | None = None,
+) -> Dataset:
     dataset = db.get(Dataset, dataset_id)
     if dataset is None or dataset.customer_id != customer_id:
         raise BaseDatasetNotFound(f"基础数据集 {dataset_id} 不存在或不属于本客户")
+    if customer is not None:
+        # 建/改管线也是读受限数据集：无 grant ⇒ 403，MUST NOT 落库。
+        acl.can_access(
+            db,
+            customer=customer,
+            actor_sub=actor_sub,
+            role=role,
+            dataset=dataset,
+            need=acl.NEED_READ,
+        )
     return dataset
 
 
@@ -219,10 +238,20 @@ def create_pipeline(
     base_dataset_id: str,
     steps: object,
     created_by: str,
+    customer: object | None = None,
+    actor_sub: str | None = None,
+    role: str | None = None,
 ) -> TransformPipeline:
     """建管线 + 版本 1（append-only 版本链的起点）。"""
     cleaned = validate_steps(steps)
-    _require_base_dataset(db, customer_id, base_dataset_id)
+    _require_base_dataset(
+        db,
+        customer_id,
+        base_dataset_id,
+        customer=customer,
+        actor_sub=actor_sub,
+        role=role,
+    )
     pipeline = TransformPipeline(
         customer_id=customer_id,
         name=name.strip()[:200],
@@ -255,6 +284,8 @@ def update_pipeline(
     base_dataset_id: str | None = None,
     steps: object = None,
     actor_sub: str = "",
+    customer: object | None = None,
+    role: str | None = None,
 ) -> tuple[TransformPipeline, int | None]:
     """整量更新：仅元信息（名称/描述）→ 就地改不动版本；步骤或基础数据集
     变更 → 追加新版本（append-only，旧版本原样可查）。
@@ -268,8 +299,16 @@ def update_pipeline(
     # 备选 B 明确否掉 diff 语义）
     if steps_changed:
         cleaned = validate_steps(steps)
-    if base_changed:
-        _require_base_dataset(db, pipeline.customer_id, base_dataset_id)
+    if steps_changed or base_changed:
+        # 新版本会读该 base：成员无 grant ⇒ 403（steps-only 更新同样要过闸）
+        _require_base_dataset(
+            db,
+            pipeline.customer_id,
+            base_dataset_id or pipeline.base_dataset_id,
+            customer=customer,
+            actor_sub=actor_sub,
+            role=role,
+        )
 
     if name is not None:
         pipeline.name = name.strip()[:200]
@@ -634,6 +673,7 @@ def enqueue_run(
     version: int | None = None,
     trigger: str = TRIGGER_MANUAL,
     actor: str | None = None,
+    actor_sub: str | None = None,
 ) -> PipelineRun:
     """落一条 ``queued`` run（租约队列待领取）并建节点行（design D3）。
 
@@ -649,6 +689,7 @@ def enqueue_run(
         pipeline_id=pipeline.id,
         version=version_no,
         trigger=trigger,
+        actor_sub=actor_sub,
         status=STATUS_QUEUED,
         started_at=_utcnow_naive(),
     )
