@@ -1226,9 +1226,20 @@ def test_approved_request_does_not_cross_tier_narrowing(client, ai_session) -> N
     ).status_code == 200
 
 
-def test_copy_denial_does_not_oracle_existence(client, ai_session, caplog) -> None:
+def test_copy_denial_does_not_oracle_existence(
+    client, ai_session, monkeypatch
+) -> None:
     """他租户对 private/link/draft/archived 与不存在 id 的 copy 响应完全同形；
     真实原因只进服务端日志。旧实现 detail 不同 ⇒ 本用例先红。"""
+    from fd_wire_api.market import artifact_routes as artifact_routes_module
+
+    logged: list[str] = []
+    monkeypatch.setattr(
+        artifact_routes_module.logger,
+        "warning",
+        lambda msg, *args, **kwargs: logged.append(msg % args if args else msg),
+    )
+
     private = make_artifact(client, ai_session)  # 发布但从未设可见性
     link_art = make_artifact(client, ai_session)
     assert put_visibility(
@@ -1257,7 +1268,7 @@ def test_copy_denial_does_not_oracle_existence(client, ai_session, caplog) -> No
     ]
     shapes = {(r.status_code, r.json()["detail"]) for r in denials}
     assert shapes == {(404, "产物不存在或不可访问")}
-    assert "reason=" in caplog.text  # 原因仅进服务端日志
+    assert len(logged) == len(denials) and all("reason=" in m for m in logged)
 
     # 正例：owner 复制自己的 private 产物仍正常
     assert client.post(
