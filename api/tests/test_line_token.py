@@ -49,7 +49,7 @@ def mint_line_token(
     aud: str = LINE,
     source: str = LINE,
     iss: str = ISSUER,
-    scope: str = "line:read line:write",
+    scope: str = "line:read",
     ttl: int = 300,
     email: str | None = None,
     tag: str = "line",
@@ -82,7 +82,8 @@ def test_valid_token_yields_identity():
     ident = verify_line_token(mint_line_token(email="a@b.c"), settings=_settings())
     assert ident.subject == "caller-1"
     assert ident.email == "a@b.c"
-    assert ident.scope == ("line:read", "line:write")
+    assert ident.scope == ("line:read",)
+    assert ident.can_write is False
     assert ident.source == LINE
     assert ident.jti
     assert ident.logto_sub is None  # absent unless the minting gateway sets it
@@ -186,7 +187,7 @@ def test_ttl_over_ceiling_rejected():
     assert exc.value.reason == LineTokenRejected.TTL_TOO_LONG
 
 
-@pytest.mark.parametrize("claim", ["sub", "jti", "exp", "source"])
+@pytest.mark.parametrize("claim", ["sub", "jti", "exp", "iat", "source"])
 def test_missing_claim_rejected(claim):
     token = mint_line_token(drop=(claim,))
     with pytest.raises(LineTokenRejected) as exc:
@@ -218,3 +219,26 @@ def test_scope_is_split_on_whitespace():
 def test_empty_scope_is_empty_tuple():
     ident = verify_line_token(mint_line_token(scope=""), settings=_settings())
     assert ident.scope == ()
+
+
+def test_missing_iat_rejected_even_with_long_exp():
+    """`iat` 缺失不得跳过 600s 上限（enforce-line-token-scope-and-iat）。"""
+    now = int(time.time())
+    private_key, _ = _rsa_keypair("line")
+    token = pyjwt.encode(
+        {
+            "iss": ISSUER, "aud": LINE, "source": LINE, "sub": "caller-1",
+            "jti": "j-1", "scope": "line:read",
+            "exp": now + 10 * 365 * 24 * 3600,
+        },
+        private_key, algorithm="RS256",
+    )
+    with pytest.raises(LineTokenRejected) as exc:
+        verify_line_token(token, settings=_settings())
+    assert exc.value.reason == LineTokenRejected.MISSING_CLAIM
+    assert exc.value.detail == "iat"
+
+
+def test_write_scope_can_write():
+    ident = verify_line_token(mint_line_token(scope="line:read line:write"), settings=_settings())
+    assert ident.can_write is True
