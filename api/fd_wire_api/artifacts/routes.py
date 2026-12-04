@@ -522,6 +522,7 @@ def refresh_artifact(
                     spec=base,
                     customer_id=customer_id,
                     engine_factory=engine_factory,
+                    now=service.utc_now_iso(),
                 )
                 panel_results.extend(contract_results)
             new_spec = base

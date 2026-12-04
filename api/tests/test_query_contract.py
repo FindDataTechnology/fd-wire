@@ -264,6 +264,84 @@ def run_contracts(db, spec: dict, engine=None):
     )
 
 
+class TestPerPanelAsOf:
+    """每个面板自己的取数时刻：refreshed 前进，kept 保留旧值或未知。
+
+    没有它，一个混合刷新里 kept 面板带着旧快照、顶着整板 refreshed_at，
+    读面（以及分享出去的截图）无法分辨哪个数字停在更早。
+    """
+
+    def test_refreshed_panel_gets_as_of(self, db) -> None:
+        make_dataset(db, columns=[("amount", "REAL")], rows=[{"amount": 1}])
+        spec = {
+            "title": "看板",
+            "spec": {
+                "panels": [
+                    make_panel("p1", query={"dataset_id": "ds-1", "columns": ["amount"]})
+                ]
+            },
+        }
+        new_spec, results = query_contract.refresh_spec_with_contracts(
+            db,
+            spec=spec,
+            customer_id=CUST,
+            engine_factory=lambda customer_id: FakeEngine(),
+            now="2026-12-05T10:00:00Z",
+        )
+        panel = new_spec["spec"]["panels"][0]
+        assert panel["snapshot"]["as_of"] == "2026-12-05T10:00:00Z"
+        assert results[0]["as_of"] == "2026-12-05T10:00:00Z"
+
+    def test_kept_panel_keeps_its_old_as_of(self, db) -> None:
+        """kept 面板不动 as_of：它是上次真正取数的时刻，不是这轮刷新的时刻。"""
+        spec = {
+            "title": "看板",
+            "spec": {
+                "panels": [
+                    make_panel(
+                        "p1",
+                        snapshot={
+                            "columns": ["amount"],
+                            "rows": [[1]],
+                            "as_of": "2026-12-01T08:00:00Z",
+                        },
+                    )
+                ]
+            },
+        }
+        new_spec, results = query_contract.refresh_spec_with_contracts(
+            db,
+            spec=spec,
+            customer_id=CUST,
+            engine_factory=lambda customer_id: FakeEngine(),
+            now="2026-12-05T10:00:00Z",
+        )
+        panel = new_spec["spec"]["panels"][0]
+        assert panel["snapshot"]["as_of"] == "2026-12-01T08:00:00Z"
+        assert results[0]["status"] == "kept"
+        assert results[0]["as_of"] == "2026-12-01T08:00:00Z"
+
+    def test_kept_panel_without_prior_as_of_reports_unknown(self, db) -> None:
+        """历史快照没有 as_of 时说「未知」，不要拿整板时间冒充。"""
+        spec = {
+            "title": "看板",
+            "spec": {
+                "panels": [
+                    make_panel("p1", snapshot={"columns": ["amount"], "rows": [[1]]})
+                ]
+            },
+        }
+        new_spec, results = query_contract.refresh_spec_with_contracts(
+            db,
+            spec=spec,
+            customer_id=CUST,
+            engine_factory=lambda customer_id: FakeEngine(),
+            now="2026-12-05T10:00:00Z",
+        )
+        assert "as_of" not in new_spec["spec"]["panels"][0]["snapshot"]
+        assert "as_of" not in results[0]  # 未知就说未知，不编一个时间
+
+
 class TestApiTierExecution:
     def test_snapshot_values_normalized_and_projected(self, db) -> None:
         """快照归一：None→null、bool/嵌套→str 不丢数据、数值/字符串原样；

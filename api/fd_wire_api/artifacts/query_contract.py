@@ -222,8 +222,12 @@ def _query_dataset(
     return client.call(TOOL_QUERY, arguments)
 
 
-def _build_snapshot(query: dict, result: object) -> tuple[dict, str | None]:
-    """查询响应 → 面板快照；形状/投影非法返回 (原值 None, 错误文案)。"""
+def _build_snapshot(query: dict, result: object, *, as_of: str | None = None) -> tuple[dict, str | None]:
+    """查询响应 → 面板快照；形状/投影非法返回 (原值 None, 错误文案)。
+
+    ``as_of`` 是**这次真的取到数**的时刻，写进快照。没有它，kept 面板
+    只能顶着整板 ``refreshed_at``，读面无法分辨「刚查过」与「沿用旧值」。
+    """
     if not isinstance(result, dict):
         return None, f"查询返回形态异常: {result!r}"
     cards = result.get("columns")
@@ -259,7 +263,10 @@ def _build_snapshot(query: dict, result: object) -> tuple[dict, str | None]:
             )
         else:
             return None, f"查询返回行形态异常: {row!r}"
-    return {"columns": list(projection), "rows": snapshot_rows}, None
+    snapshot: dict = {"columns": list(projection), "rows": snapshot_rows}
+    if as_of is not None:
+        snapshot["as_of"] = as_of
+    return snapshot, None
 
 
 def refresh_spec_with_contracts(
@@ -268,6 +275,7 @@ def refresh_spec_with_contracts(
     spec: dict,
     customer_id: str,
     engine_factory: EngineClientFactory,
+    now: str | None = None,
 ) -> tuple[dict, list[dict]]:
     """契约路径确定性刷新：逐面板执行合法 query → 快照写回，返回
     (新 spec〔信封原形状〕, 逐面板结果列表)。
@@ -294,7 +302,12 @@ def refresh_spec_with_contracts(
         panel_id = _panel_id(panel, index)
         query = plan.get(index)
         if query is None:  # 无 query（或 query 非法被宽容丢弃）→ 保留原快照
-            results.append({"panel_id": panel_id, "status": "kept"})
+            prior = panel.get("snapshot") if isinstance(panel, dict) else None
+            prior_as_of = prior.get("as_of") if isinstance(prior, dict) else None
+            kept_result = {"panel_id": panel_id, "status": "kept"}
+            if prior_as_of is not None:
+                kept_result["as_of"] = prior_as_of
+            results.append(kept_result)
             continue
         try:
             result = _query_dataset(
@@ -322,13 +335,16 @@ def refresh_spec_with_contracts(
         if isinstance(result, dict) and result.get("error"):
             results.append({"panel_id": panel_id, "status": "failed", "error": str(result["error"])})
             continue
-        snapshot, error = _build_snapshot(query, result)
+        snapshot, error = _build_snapshot(query, result, as_of=now)
         if error is not None:
             results.append({"panel_id": panel_id, "status": "failed", "error": error})
             continue
         # 只换 snapshot：面板其余字段（query/source/config/type/span/title/id）不动
         panel["snapshot"] = snapshot
-        results.append({"panel_id": panel_id, "status": "refreshed"})
+        refreshed_result = {"panel_id": panel_id, "status": "refreshed"}
+        if now is not None:
+            refreshed_result["as_of"] = now
+        results.append(refreshed_result)
         refreshed += 1
 
     if plan and refreshed == 0:
