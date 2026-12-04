@@ -117,8 +117,8 @@ def _rate_gate(request: Request) -> None:
 
 
 def _set_cache_headers(response: Response) -> None:
-    """缓存提示：公开只读内容的公共缓存窗口（CDN/静态构建可安全复用）。"""
-    response.headers["Cache-Control"] = f"public, max-age={SHOWCASE_CACHE_SECONDS}"
+    """不缓存：橱窗内容可被撤回/归档，边缘缓存不得越过下架语义。"""
+    response.headers["Cache-Control"] = "no-store"
 
 
 @router.get("/dashboards")

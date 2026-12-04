@@ -66,6 +66,7 @@ from ..console.auth import require_console_customer_id
 from ..datasets import api_store
 from ..datasets.db import get_db as get_datasets_db
 from ..market.platform_publisher import PLATFORM_PUBLISHER_NAME
+from ..market.showcase_routes import reset_showcase_cache
 from ..datasets.ingest import (
     EngineCallError,
     EngineClientFactory,
@@ -292,6 +293,7 @@ def _transition(artifact_id: int, action: str, customer_id: str, db: Session):
         # 发布证据门 enforce 模式（wire-info-stream-program 4.3）：校验失败
         # 422 并指名证据项；archive/restore 不抛此异常，语义不受影响。
         raise HTTPException(status_code=422, detail=str(exc)) from exc
+    reset_showcase_cache()  # 状态变更即失效匿名橱窗缓存（撤回即时失效）
     return artifact_detail(artifact, service.current_spec(db, artifact))
 
 
@@ -322,6 +324,7 @@ def republish_artifact(
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except service.InvalidArtifactSpec as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
+    reset_showcase_cache()
     return artifact_detail(artifact, service.current_spec(db, artifact))
 
 

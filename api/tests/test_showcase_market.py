@@ -51,6 +51,7 @@ SUB_CUSTOMER = "sub-sc-customer"
 SUB_PLATFORM = "sub-sc-platform"
 CUSTOMER_ID = "sc-customer"
 CUSTOMER_H = bearer(mint_id_token(SUB_CUSTOMER))
+PLATFORM_H = bearer(mint_id_token(SUB_PLATFORM))
 
 DASH_SPEC = {
     "title": "平台宏观看板",
@@ -243,8 +244,8 @@ def test_anonymous_list_returns_platform_dashboards(client, ai_session) -> None:
     assert item["panel_count"] == 1
     # 匿名面不返回租户标识
     assert "customer" not in str(item).lower()
-    # 缓存提示
-    assert "max-age" in resp.headers["cache-control"]
+    # 撤回语义：不得让 CDN 缓存越过下架
+    assert resp.headers["cache-control"] == "no-store"
 
 
 def test_anonymous_detail_includes_full_spec(client, ai_session) -> None:
@@ -299,24 +300,34 @@ def test_customer_title_does_not_leak_into_showcase(client, ai_session) -> None:
 
 
 def test_unpublish_removes_from_showcase(client, ai_session) -> None:
-    """改回 private 后立即从匿名面消失。"""
+    """改回 private 后立即从匿名面消失（生产写路径自己失效缓存，不手工 reset）。"""
     artifact = make_artifact(ai_session)
     assert client.get("/api/v1/showcase/dashboards").json()["total"] == 1
+    assert client.get(
+        f"/api/v1/showcase/dashboards/{artifact.id}"
+    ).status_code == 200  # 先填充 detail 缓存
 
-    artifact.visibility = "private"
-    ai_session.commit()
-    reset_showcase_cache()  # 缓存是单进程的；生产上 TTL 60s 内由下架语义兜住
+    resp = client.put(
+        f"/api/v1/artifacts/{artifact.id}/visibility",
+        json={"visibility": "private"},
+        headers=PLATFORM_H,
+    )
+    assert resp.status_code == 200, resp.text
 
     assert client.get("/api/v1/showcase/dashboards").json()["total"] == 0
     assert client.get(f"/api/v1/showcase/dashboards/{artifact.id}").status_code == 404
 
 
 def test_archive_removes_from_showcase(client, ai_session) -> None:
-    """归档同样立即从匿名面消失。"""
+    """归档同样立即从匿名面消失（走归档写路径，不手工 reset）。"""
     artifact = make_artifact(ai_session)
-    artifact.status = "archived"
-    ai_session.commit()
-    reset_showcase_cache()
+    assert client.get(f"/api/v1/showcase/dashboards/{artifact.id}").status_code == 200
+
+    resp = client.post(
+        f"/api/v1/artifacts/{artifact.id}/archive", headers=PLATFORM_H
+    )
+    assert resp.status_code == 200, resp.text
+
     assert client.get("/api/v1/showcase/dashboards").json()["total"] == 0
     assert client.get(f"/api/v1/showcase/dashboards/{artifact.id}").status_code == 404
 

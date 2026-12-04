@@ -20,6 +20,8 @@
 
 from __future__ import annotations
 
+import logging
+
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
 from sqlalchemy import select
@@ -35,8 +37,14 @@ from ..datasets.db import get_db as get_datasets_db
 from . import artifact_browse as browse
 
 from . import artifact_service as service
+from .showcase_routes import reset_showcase_cache
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/v1", tags=["artifact-market"])
+
+#: copy 面统一不可见文案（不区分「不存在」与「存在但无权」）
+_COPY_NOT_FOUND = "产物不存在或不可访问"
 
 
 # ── 请求体 ────────────────────────────────────────────────────────────
@@ -133,6 +141,7 @@ def put_artifact_visibility(
         )
     except service.ArtifactMarketError as exc:
         raise _market_error(exc) from exc
+    reset_showcase_cache()
     return {
         **service.visibility_view(artifact),
         "grants": service.list_grants(db, artifact.id)
@@ -184,6 +193,7 @@ def add_artifact_grant(
         )
     except service.ArtifactMarketError as exc:
         raise _market_error(exc) from exc
+    reset_showcase_cache()
     return {"artifact_id": artifact_id, "grants": service.list_grants(db, artifact_id)}
 
 
@@ -208,6 +218,7 @@ def remove_artifact_grant(
         grants=wanted,
         actor_sub=sub,
     )
+    reset_showcase_cache()
     return {"artifact_id": artifact_id, "grants": service.list_grants(db, artifact_id)}
 
 
@@ -516,18 +527,32 @@ def copy_market_artifact(
     db: Session = Depends(get_db),
 ) -> dict:
     """复制到自己账号（Q4 快照剥离 + 绑定重映射 + Q7 溯源指针）。"""
-    artifact = _artifact_any(db, artifact_id)
+    try:
+        artifact = _artifact_any(db, artifact_id)
+    except HTTPException:
+        # 对外统一「不存在或不可访问」；真实原因只进服务端日志
+        logger.warning(
+            "copy denied artifact_id=%s caller=%s reason=not_found",
+            artifact_id,
+            customer_id,
+        )
+        raise HTTPException(status_code=404, detail=_COPY_NOT_FOUND) from None
     try:
         return service.copy_artifact(
             db, artifact=artifact, caller_customer_id=customer_id
         )
     except service.ArtifactMarketError as exc:
-        if (
-            exc.status_code == 404
-            and _former_consumer(db, artifact_id, customer_id)
-        ):
-            raise HTTPException(
-                status_code=403,
-                detail="该产物已被发布方撤回或下架，暂不可复制",
-            ) from exc
+        if exc.status_code == 404:
+            logger.warning(
+                "copy denied artifact_id=%s caller=%s reason=%s",
+                artifact_id,
+                customer_id,
+                exc,
+            )
+            if _former_consumer(db, artifact_id, customer_id):
+                raise HTTPException(
+                    status_code=403,
+                    detail="该产物已被发布方撤回或下架，暂不可复制",
+                ) from exc
+            raise HTTPException(status_code=404, detail=_COPY_NOT_FOUND) from exc
         raise _market_error(exc) from exc

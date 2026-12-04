@@ -1224,3 +1224,42 @@ def test_approved_request_does_not_cross_tier_narrowing(client, ai_session) -> N
     assert client.get(
         f"/api/v1/market/artifacts/{aid}/render", headers=CONSUMER_H
     ).status_code == 200
+
+
+def test_copy_denial_does_not_oracle_existence(client, ai_session, caplog) -> None:
+    """他租户对 private/link/draft/archived 与不存在 id 的 copy 响应完全同形；
+    真实原因只进服务端日志。旧实现 detail 不同 ⇒ 本用例先红。"""
+    private = make_artifact(client, ai_session)  # 发布但从未设可见性
+    link_art = make_artifact(client, ai_session)
+    assert put_visibility(
+        client, link_art["id"], {"visibility": "link"}
+    ).status_code == 200
+    draft = make_artifact(client, ai_session, publish=False)
+    archived = make_artifact(client, ai_session)
+    assert client.post(
+        f"/api/v1/artifacts/{archived['id']}/archive", headers=OWNER
+    ).status_code == 200
+
+    denials = [
+        client.post("/api/v1/market/artifacts/999999/copy", headers=CONSUMER_H),
+        client.post(
+            f"/api/v1/market/artifacts/{private['id']}/copy", headers=CONSUMER_H
+        ),
+        client.post(
+            f"/api/v1/market/artifacts/{link_art['id']}/copy", headers=CONSUMER_H
+        ),
+        client.post(
+            f"/api/v1/market/artifacts/{draft['id']}/copy", headers=CONSUMER_H
+        ),
+        client.post(
+            f"/api/v1/market/artifacts/{archived['id']}/copy", headers=CONSUMER_H
+        ),
+    ]
+    shapes = {(r.status_code, r.json()["detail"]) for r in denials}
+    assert shapes == {(404, "产物不存在或不可访问")}
+    assert "reason=" in caplog.text  # 原因仅进服务端日志
+
+    # 正例：owner 复制自己的 private 产物仍正常
+    assert client.post(
+        f"/api/v1/market/artifacts/{private['id']}/copy", headers=OWNER
+    ).status_code == 200
